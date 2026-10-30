@@ -1,0 +1,19 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      DATA_DIR: /var/lib/corgi-query
+      APP_ORIGIN: ${APP_ORIGIN:-}
+      TRUST_PROXY: "true"
+    volumes:
+      - ${DATA_PATH:?Set DATA_PATH to a private directory}:/var/lib/corgi-query
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true

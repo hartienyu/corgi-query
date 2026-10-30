@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+runtime
+private
+data
+backups
+logs
+node_modules
+*.sqlite*
+*.db*
+*.pem
+*.key
+catalog.json
+providers.json
+serial-index.json

@@ -1,0 +1,29 @@
+[Unit]
+Description=Corgi Query
+After=network.target
+
+[Service]
+Type=simple
+User=corgi-query
+Group=corgi-query
+WorkingDirectory=/opt/corgi-query
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=PORT=3000
+Environment=DATA_DIR=/var/lib/corgi-query
+EnvironmentFile=-/etc/corgi-query/app.env
+ExecStart=/usr/bin/node /opt/corgi-query/server.mjs
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/corgi-query
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

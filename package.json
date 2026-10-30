@@ -1,0 +1,15 @@
+{
+  "name": "corgi-query",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "柯基查询：响应式笔记本维修资料查询网站",
+  "engines": { "node": ">=22.16.0" },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "dev": "node --env-file-if-exists=.env --watch server.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check": "node --check server.mjs",
+    "check:privacy": "node scripts/check-public.mjs"
+  }
+}

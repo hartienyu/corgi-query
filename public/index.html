@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="按笔记本型号查询维修资料、原厂导热介质和官方保修入口。">
+  <title>柯基查询</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="app is-home" id="app">
+    <section class="search-panel" aria-label="设备查询">
+      <h1 class="brand">
+        <svg class="corgi-logo" viewBox="0 0 64 64" fill="none" aria-hidden="true"><path d="M12 29 9 9c-.4-2.4 1.2-3.3 3.1-1.9L26 18h12L51.9 7.1C53.8 5.7 55.4 6.6 55 9l-3 20c3.2 4.2 4.8 8.5 4.8 13 0 11.3-10.8 16.5-24.8 16.5S7.2 53.3 7.2 42c0-4.5 1.6-8.8 4.8-13Z" fill="#D8AB73"/><path d="m15 15 2 15 9-8-11-7Zm34 0-2 15-9-8 11-7Z" fill="#EACDB0"/><path d="M32 25c-2.2 0-5.4 6.2-7.3 12.6-6.7-.8-11.8 3-11.8 8.3 0 6.8 8.2 9.2 19.1 9.2s19.1-2.4 19.1-9.2c0-5.3-5.1-9.1-11.8-8.3C37.4 31.2 34.2 25 32 25Z" fill="#FCF8F0"/><ellipse cx="22" cy="34" rx="2.5" ry="3" fill="#33434B"/><ellipse cx="42" cy="34" rx="2.5" ry="3" fill="#33434B"/><path d="M28 43.5c0-1.7 8-1.7 8 0 0 2.2-2.7 4-4 4s-4-1.8-4-4Z" fill="#33434B"/><path d="M27 50c1.5 1 3.2 1 5-1 1.8 2 3.5 2 5 1" stroke="#33434B" stroke-width="1.7" stroke-linecap="round"/></svg>
+        <span>柯基查询</span>
+      </h1>
+      <form id="search-form" novalidate>
+        <div class="search-bar">
+          <label class="sr-only" for="serial-input">笔记本序列号</label>
+          <input id="serial-input" class="serial-input" name="serialNumber" placeholder="输入笔记本序列号" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="64" aria-describedby="search-message">
+          <label class="sr-only" for="brand-select">品牌</label>
+          <select id="brand-select" aria-describedby="search-message"><option value="">品牌：自动</option></select>
+          <button class="primary-button query-button" id="query-button" type="submit">查询</button>
+        </div>
+        <p class="search-message" id="search-message" role="status" aria-live="polite" hidden></p>
+      </form>
+      <section class="model-picker" id="model-picker" aria-labelledby="model-picker-title" hidden>
+        <div class="picker-heading"><h2 id="model-picker-title">选择具体型号</h2><a id="picker-warranty" class="text-link" target="_blank" rel="noopener noreferrer" hidden>官网保修 <span aria-hidden="true">↗</span></a></div>
+        <label class="sr-only" for="model-search">搜索同品牌型号</label>
+        <input id="model-search" class="model-search" placeholder="输入铭牌上的型号，搜索已收录资料" autocomplete="off" maxlength="100">
+        <p class="picker-message" id="picker-message" role="status" aria-live="polite"></p>
+        <div class="model-options" id="model-options" aria-label="已收录型号"></div>
+      </section>
+    </section>
+
+    <section class="result-view" id="result-view" aria-labelledby="model-title" hidden>
+      <div class="device-heading">
+        <div class="device-name"><h2 id="model-title"></h2><p id="model-subtitle"></p><span class="match-label" id="match-label"></span></div>
+        <div class="warranty"><span>保修：待官网核验</span><a id="warranty-link" class="text-link" target="_blank" rel="noopener noreferrer" hidden>官网保修 <span aria-hidden="true">↗</span></a></div>
+      </div>
+      <dl class="specifications">
+        <div class="spec-group thermal-group"><div class="thermal-line"><dt>CPU</dt><dd id="cpu-tim">待确认</dd></div><div class="thermal-line"><dt>GPU</dt><dd id="gpu-tim">待确认</dd></div></div>
+        <div class="spec-group"><dt>主板倒装</dt><dd id="inverted-motherboard">待确认</dd></div>
+        <div class="spec-group connector-group" id="connector-group"><dt>电池接口 <button id="connector-help" class="help-button" type="button" aria-label="查看电池接口资料" aria-expanded="false" aria-controls="connector-popover" hidden>?</button></dt><dd id="battery-connector">待确认</dd><div class="connector-popover" id="connector-popover" role="region" aria-label="电池接口资料" hidden><div id="connector-media"></div><p id="connector-caption"></p></div></div>
+        <div class="spec-group"><dt>内存插槽总数</dt><dd id="memory-slots">待确认</dd></div>
+        <div class="spec-group"><dt>SSD 插槽总数</dt><dd id="ssd-slots">待确认</dd></div>
+      </dl>
+      <div class="result-columns">
+        <section class="diagram-panel" aria-labelledby="diagram-title">
+          <h3 id="diagram-title">拆机配图</h3>
+          <div class="diagram-tabs" id="diagram-tabs" role="tablist" aria-label="拆机配图类别">
+            <button type="button" role="tab" id="tab-screws" aria-controls="diagram-content" aria-selected="true" data-image-kind="screws">螺丝位置</button>
+            <button type="button" role="tab" id="tab-cables" aria-controls="diagram-content" aria-selected="false" tabindex="-1" data-image-kind="cables">后盖排线</button>
+            <button type="button" role="tab" id="tab-battery" aria-controls="diagram-content" aria-selected="false" tabindex="-1" data-image-kind="battery">电池接口</button>
+            <button type="button" role="tab" id="tab-thermal" aria-controls="diagram-content" aria-selected="false" tabindex="-1" data-image-kind="thermal">导热位置</button>
+          </div>
+          <div class="diagram-content" id="diagram-content" role="tabpanel" aria-labelledby="tab-screws">
+            <figure id="diagram-figure" hidden><img id="diagram-image" alt=""><figcaption id="diagram-caption"></figcaption></figure>
+            <div class="empty-diagram" id="diagram-empty"><svg viewBox="0 0 40 40" fill="none" aria-hidden="true"><rect x="7" y="8" width="26" height="24" rx="3" stroke="currentColor" stroke-width="1.4"/><circle cx="15" cy="16" r="2.5" stroke="currentColor" stroke-width="1.4"/><path d="m8 28 9-8 6 5 4-4 6 6" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg><p id="diagram-empty-text">暂无螺丝位置配图</p></div>
+          </div>
+        </section>
+        <div class="reference-column">
+          <section class="resources-panel" aria-labelledby="resources-title"><h3 id="resources-title">拆机资料</h3><div id="resources-list"></div><details class="sources" id="sources-details" hidden><summary>资料来源与适用范围</summary><div class="spec-details" id="spec-details"></div><ul id="sources-list"></ul></details></section>
+          <section class="comments-panel" aria-labelledby="comments-title"><h3 id="comments-title">维修补充 <span>· 当前型号</span></h3><div id="comments-list" class="comments-list" aria-live="polite"></div><form id="comment-form" novalidate><label class="sr-only" for="comment-text">补充当前型号的维修经验</label><textarea id="comment-text" name="text" rows="3" maxlength="1000" placeholder="补充这款型号的维修经验…" required></textarea><div class="comment-submit-row"><p id="comment-message" class="comment-message" role="status" aria-live="polite"></p><button id="comment-submit" class="primary-button" type="submit">发布</button></div></form></section>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
