@@ -85,7 +85,32 @@ function providerText(value, serial, maximum = 180) {
 
 function providerUrl(value, serial) {
   const url = safeUrl(value);
-  try { return url && !decodeURIComponent(url).toUpperCase().includes(serial) ? url : null; } catch { return null; }
+  try {
+    let decoded = url;
+    for (let count = 0; decoded && count < 5; count++) {
+      if (decoded.toUpperCase().includes(serial)) return null;
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) return url;
+      decoded = next;
+    }
+    return null;
+  } catch { return null; }
+}
+
+function oemModelId(brandId, value) {
+  return `oem-${brandId}-${createHash('sha256').update(value.toUpperCase()).digest('hex').slice(0, 24)}`;
+}
+
+function exactCatalogMatch(identity, models) {
+  const brandModels = models.filter(model => model.brandId === identity.brandId);
+  const sku = identity.manufacturerSku?.toUpperCase();
+  const skuMatches = sku ? brandModels.filter(model => model.manufacturerSku?.toUpperCase() === sku) : [];
+  if (skuMatches.length) return skuMatches.length === 1 ? skuMatches[0] : null;
+  const eligible = brandModels.filter(model => !sku || !model.manufacturerSku);
+  const codes = eligible.filter(model => model.modelCode?.toUpperCase() === identity.modelCode?.toUpperCase());
+  if (codes.length) return codes.length === 1 ? codes[0] : null;
+  const types = identity.machineType ? eligible.filter(model => model.machineTypes.includes(identity.machineType.toUpperCase())) : [];
+  return types.length === 1 ? types[0] : null;
 }
 
 function publicConfiguration(value, serial) {
@@ -160,10 +185,47 @@ export async function createApp(options = {}) {
   const fingerprint = serial => createHmac('sha256', key).update(normalizeSerial(serial)).digest('hex');
   const dbPath = path.join(dataDir, 'comments.sqlite');
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, model_id TEXT NOT NULL, text TEXT NOT NULL, nickname TEXT NOT NULL, created_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS comments_model_date ON comments(model_id, created_at DESC);');
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+    CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, model_id TEXT NOT NULL, text TEXT NOT NULL, nickname TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS comments_model_date ON comments(model_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS discovered_models (
+      id TEXT PRIMARY KEY, brand_id TEXT NOT NULL, display_name TEXT NOT NULL, model_code TEXT NOT NULL,
+      manufacturer_sku TEXT, machine_type TEXT, product_url TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS discovered_models_brand ON discovered_models(brand_id);
+    CREATE TABLE IF NOT EXISTS oem_identities (
+      identity_key TEXT PRIMARY KEY, brand_id TEXT NOT NULL, display_name TEXT NOT NULL, model_code TEXT NOT NULL,
+      manufacturer_sku TEXT, machine_type TEXT, discovered_id TEXT NOT NULL, canonical_id TEXT NOT NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS oem_identities_canonical ON oem_identities(canonical_id);
+    CREATE INDEX IF NOT EXISTS oem_identities_brand ON oem_identities(brand_id);
+    CREATE TABLE IF NOT EXISTS model_aliases (
+      alias_id TEXT NOT NULL, identity_key TEXT NOT NULL, PRIMARY KEY(alias_id, identity_key));
+    CREATE INDEX IF NOT EXISTS model_aliases_identity ON model_aliases(identity_key);`);
   await chmod(dbPath, 0o600).catch(() => {});
-  const queryComments = db.prepare('SELECT id, text, nickname, created_at AS createdAt FROM comments WHERE model_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 20');
+  const queryComments = db.prepare(`SELECT id, text, nickname, created_at AS createdAt FROM comments
+    WHERE model_id = ? OR model_id IN (
+      SELECT aliases.alias_id FROM model_aliases aliases JOIN oem_identities identities ON identities.identity_key = aliases.identity_key
+      GROUP BY aliases.alias_id HAVING COUNT(DISTINCT identities.canonical_id) = 1 AND MIN(identities.canonical_id) = ?)
+    ORDER BY created_at DESC, rowid DESC LIMIT 20`);
   const addComment = db.prepare('INSERT INTO comments (id, model_id, text, nickname, created_at) VALUES (?, ?, ?, ?, ?)');
+  const readDiscovered = db.prepare(`SELECT id, brand_id AS brandId, display_name AS displayName, model_code AS modelCode,
+    manufacturer_sku AS manufacturerSku, machine_type AS machineType, product_url AS productUrl FROM discovered_models ORDER BY created_at, id`);
+  const readIdentities = db.prepare(`SELECT identity_key AS identityKey, brand_id AS brandId, display_name AS displayName,
+    model_code AS modelCode, manufacturer_sku AS manufacturerSku, machine_type AS machineType,
+    discovered_id AS discoveredId, canonical_id AS canonicalId FROM oem_identities ORDER BY created_at, identity_key`);
+  const readAliasTargets = db.prepare(`SELECT aliases.alias_id AS aliasId, identities.canonical_id AS canonicalId
+    FROM model_aliases aliases JOIN oem_identities identities ON identities.identity_key = aliases.identity_key`);
+  const updateCanonical = db.prepare('UPDATE oem_identities SET canonical_id = ?, updated_at = ? WHERE identity_key = ?');
+  const saveDiscovered = db.prepare(`INSERT INTO discovered_models
+    (id, brand_id, display_name, model_code, manufacturer_sku, machine_type, product_url, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+    display_name = excluded.display_name, model_code = excluded.model_code, manufacturer_sku = excluded.manufacturer_sku,
+    machine_type = excluded.machine_type, product_url = excluded.product_url, updated_at = excluded.updated_at`);
+  const saveIdentity = db.prepare(`INSERT INTO oem_identities
+    (identity_key, brand_id, display_name, model_code, manufacturer_sku, machine_type, discovered_id, canonical_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(identity_key) DO UPDATE SET
+    canonical_id = excluded.canonical_id, updated_at = excluded.updated_at`);
+  const saveAlias = db.prepare('INSERT OR IGNORE INTO model_aliases(alias_id, identity_key) VALUES (?, ?)');
   const configPaths = {
     catalog: options.catalogPath || process.env.CATALOG_PATH || path.join(dataDir, 'catalog.json'),
     providers: options.providersPath || process.env.PROVIDERS_PATH || path.join(dataDir, 'providers.json'),
@@ -174,11 +236,13 @@ export async function createApp(options = {}) {
   let resolver = options.resolver || null;
   if (!resolver && process.env.RESOLVER_MODULE) { const extension = await import(pathToFileURL(path.resolve(process.env.RESOLVER_MODULE)).href); resolver = extension.identify; }
   resolver ||= identifyManufacturer;
-  const discoveredModels = new Map();
   const rates = new Map();
   const rateKey = randomBytes(32);
   let cachedConfig = null;
   let cachedSignature = '';
+  let metadataVersion = 0;
+  let cachedMetadataVersion = -1;
+  let publicIndex = null;
   function limit(req, type, amount) {
     const address = trustProxy ? String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim() : req.socket.remoteAddress;
     const bucketKey = type + ':' + createHmac('sha256', rateKey).update(address || '').digest('hex');
@@ -199,8 +263,56 @@ export async function createApp(options = {}) {
       const models = (Array.isArray(catalog.models) ? catalog.models : []).map(model => publicModel(model, brands)).filter(Boolean);
       cachedConfig = { brands, models }; cachedSignature = signature;
     }
-    const { brands, models } = cachedConfig;
-    return { brands, models: [...models, ...[...discoveredModels.values()].filter(item => !models.some(model => model.id === item.id))] };
+    if (!publicIndex || cachedMetadataVersion !== metadataVersion || publicIndex.config !== cachedConfig) {
+      const {brands, models:catalogModels} = cachedConfig;
+      const staticIds = new Set(catalogModels.map(model => model.id));
+      for (const identity of readIdentities.all()) {
+        const match = exactCatalogMatch(identity, catalogModels);
+        const target = match?.id || identity.discoveredId;
+        if (target !== identity.canonicalId) updateCanonical.run(target, new Date().toISOString(), identity.identityKey);
+      }
+      const targets = new Map();
+      for (const {aliasId,canonicalId} of readAliasTargets.all()) {
+        if (!targets.has(aliasId)) targets.set(aliasId, new Set());
+        targets.get(aliasId).add(canonicalId);
+      }
+      const aliases = new Map([...targets].filter(([,ids]) => ids.size === 1).map(([id,ids]) => [id,[...ids][0]]));
+      const models = [...catalogModels];
+      for (const discovered of readDiscovered.all()) {
+        if (staticIds.has(discovered.id) || (aliases.has(discovered.id) && aliases.get(discovered.id) !== discovered.id)) continue;
+        const model = publicModel({id:discovered.id,brandId:discovered.brandId,displayName:discovered.displayName,
+          modelCode:discovered.modelCode,manufacturerSku:discovered.manufacturerSku,
+          machineTypes:discovered.machineType ? [discovered.machineType] : [],
+          configurationScope:'厂商序列号查询返回的型号；维修用料与插槽资料尚待补充。',
+          sources:discovered.productUrl ? [{title:'厂商产品资料',url:discovered.productUrl}] : [],verificationStatus:'reference'},brands);
+        if (model) models.push(model);
+      }
+      publicIndex = {config:cachedConfig,brands,models,catalogModels,aliases,identities:readIdentities.all(),byId:new Map(models.map(model => [model.id,model]))};
+      cachedMetadataVersion = metadataVersion;
+    }
+    return publicIndex;
+  }
+  function resolveModel(id, index) {
+    if (index.catalogModels.some(model => model.id === id)) return index.byId.get(id);
+    return index.byId.get(index.aliases.get(id) || id);
+  }
+  function rememberIdentity(identity, canonicalId, productUrl) {
+    const discoveredId = oemModelId(identity.brandId, identity.manufacturerSku || identity.modelCode);
+    const identityKey = createHash('sha256').update(JSON.stringify([identity.brandId,identity.displayName,
+      identity.modelCode,identity.manufacturerSku,identity.machineType].map(value => value?.toUpperCase() || ''))).digest('hex');
+    const target = canonicalId || discoveredId;
+    const now = new Date().toISOString();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      saveDiscovered.run(discoveredId,identity.brandId,identity.displayName,identity.modelCode,
+        identity.manufacturerSku,identity.machineType,productUrl,now,now);
+      saveIdentity.run(identityKey,identity.brandId,identity.displayName,identity.modelCode,
+        identity.manufacturerSku,identity.machineType,discoveredId,target,now,now);
+      for (const aliasId of new Set([discoveredId,oemModelId(identity.brandId,identity.modelCode)])) saveAlias.run(aliasId,identityKey);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+    metadataVersion++;
+    return target;
   }
   function json(res, status, value) { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); }
   function sameOrigin(req) {
@@ -223,7 +335,8 @@ export async function createApp(options = {}) {
       if (pathname.startsWith('/api/')) {
         if (!['GET', 'POST'].includes(req.method)) throw new PublicError(405, '不支持此操作');
         if (req.method === 'POST') sameOrigin(req);
-        const { brands, models } = await config();
+        const index = await config();
+        const { brands, models } = index;
         if (req.method === 'GET' && pathname === '/api/config') return json(res, 200, { brands, catalogCount: models.length });
         if (req.method === 'POST' && pathname === '/api/identify') {
           limit(req, 'identify', 50);
@@ -231,9 +344,9 @@ export async function createApp(options = {}) {
           const serialNumber = normalizeSerial(body.serialNumber);
           let brandId = typeof body.brandId === 'string' ? body.brandId : '';
           if (brandId && !brands.some(b => b.id === brandId)) throw new PublicError(400, '品牌未知，请选择品牌');
-          const index = await jsonFile(configPaths.serialIndex, { mappings: [] });
+          const serialIndex = await jsonFile(configPaths.serialIndex, { mappings: [] });
           const hash = fingerprint(serialNumber);
-          const match = Array.isArray(index.mappings) ? index.mappings.find(item => item.fingerprint === hash && (!brandId || item.brandId === brandId)) : null;
+          const match = Array.isArray(serialIndex.mappings) ? serialIndex.mappings.find(item => item.fingerprint === hash && (!brandId || item.brandId === brandId)) : null;
           const brandCandidates = guessBrands(serialNumber);
           if (!brandId && match) brandId = match.brandId;
           if (!brandId && brandCandidates.length === 1) brandId = brandCandidates[0];
@@ -247,23 +360,13 @@ export async function createApp(options = {}) {
           const deviceName = providerText(device?.displayName, serialNumber, 180);
           const machineType = providerText(device?.machineType, serialNumber, 40);
           const manufacturerSku = providerText(device?.manufacturerSku, serialNumber, 40);
-          let model = resolved?.modelId ? models.find(item => item.id === resolved.modelId && item.brandId === brandId) : null;
-          if (!model && modelCode && deviceName) {
-            const brandModels = models.filter(item => item.brandId === brandId);
-            const skuMatches = manufacturerSku ? brandModels.filter(item => item.manufacturerSku?.toUpperCase() === manufacturerSku.toUpperCase()) : [];
-            const matches = skuMatches.length ? skuMatches : brandModels.filter(item =>
-              (!manufacturerSku || !item.manufacturerSku) && (item.modelCode?.toUpperCase() === modelCode.toUpperCase() ||
-                (machineType && item.machineTypes.includes(machineType.toUpperCase()))));
-            if (matches.length === 1) model = matches[0];
-            else {
-              const id = `oem-${brandId}-${createHash('sha256').update((manufacturerSku || modelCode).toUpperCase()).digest('hex').slice(0, 24)}`;
-              const productUrl = providerUrl(device.productUrl, serialNumber);
-              model = publicModel({ id, brandId, displayName: deviceName, modelCode, manufacturerSku,
-                configurationScope: '厂商序列号查询返回的型号；维修用料与插槽资料尚待补充。',
-                sources: productUrl ? [{ title: '厂商产品资料', url: productUrl }] : [], verificationStatus: 'reference' }, brands);
-              if (discoveredModels.size >= 3000) discoveredModels.delete(discoveredModels.keys().next().value);
-              discoveredModels.set(id, model);
-            }
+          let model = resolved?.modelId ? resolveModel(resolved.modelId, index) : null;
+          if (model?.brandId !== brandId) model = null;
+          if (modelCode && deviceName) {
+            const identity = {brandId,displayName:deviceName,modelCode,manufacturerSku,machineType};
+            const catalogMatch = exactCatalogMatch(identity,index.catalogModels);
+            const target = rememberIdentity(identity,catalogMatch?.id,providerUrl(device.productUrl,serialNumber));
+            model = resolveModel(target,await config());
           }
           if (model) return json(res, 200, { status: 'matched', brandId, model,
             device: deviceName && modelCode ? { displayName: deviceName, modelCode, machineType, manufacturerSku,
@@ -271,7 +374,8 @@ export async function createApp(options = {}) {
               configuration: publicConfiguration(device.configuration, serialNumber) } : null,
             warranty, matchMethod: 'manufacturer' });
           if (match) {
-            model = models.find(item => item.id === match.modelId && item.brandId === match.brandId);
+            model = resolveModel(match.modelId,index);
+            if (model?.brandId !== match.brandId) model = null;
             if (model) return json(res, 200, { status: 'matched', brandId: model.brandId, model, warranty, matchMethod: 'registered' });
           }
           const status = resolved?.status === 'not_found' ? 'not_found' : resolved?.status === 'not_configured' ? 'not_configured' : 'provider_unavailable';
@@ -281,15 +385,25 @@ export async function createApp(options = {}) {
         if (req.method === 'GET' && pathname === '/api/models') {
           const brandId = url.searchParams.get('brandId');
           const search = (url.searchParams.get('q') || '').slice(0, 100).toLowerCase();
-          const matches = models.filter(model => (!brandId || model.brandId === brandId) && [model.displayName, model.modelCode, model.configurationScope].some(value => String(value || '').toLowerCase().includes(search)));
-          return json(res, 200, { models: matches.slice(0, 30).map(({ id, brandId: b, displayName, modelCode, year, configurationScope }) => ({ id, brandId: b, displayName, modelCode, year, configurationScope })) });
+          const matches = models.flatMap(model => {
+            if (brandId && model.brandId !== brandId) return [];
+            const matchedIdentity = search ? index.identities.find(identity => identity.canonicalId === model.id &&
+              [identity.displayName,identity.modelCode,identity.manufacturerSku,identity.machineType]
+                .some(value => String(value || '').toLowerCase().includes(search))) : null;
+            if (!matchedIdentity && ![model.displayName,model.modelCode,model.manufacturerSku,model.configurationScope]
+              .some(value => String(value || '').toLowerCase().includes(search))) return [];
+            const {id,brandId:b,displayName,modelCode,year,configurationScope} = model;
+            return [{id,brandId:b,displayName,modelCode,year,configurationScope,
+              ...(matchedIdentity ? {matchedIdentity:{displayName:matchedIdentity.displayName,modelCode:matchedIdentity.modelCode}} : {})}];
+          });
+          return json(res, 200, { models: matches });
         }
         const route = pathname.match(/^\/api\/models\/([a-zA-Z0-9_-]+)(\/comments)?$/);
         if (route) {
-          const model = models.find(item => item.id === route[1]);
+          const model = resolveModel(route[1],index);
           if (!model) throw new PublicError(404, '型号资料暂未收录');
           if (!route[2] && req.method === 'GET') return json(res, 200, { model });
-          if (route[2] && req.method === 'GET') return json(res, 200, { comments: queryComments.all(model.id) });
+          if (route[2] && req.method === 'GET') return json(res, 200, { comments: queryComments.all(model.id,model.id) });
           if (route[2] && req.method === 'POST') {
             limit(req, 'comment', 6);
             const body = await readJson(req);

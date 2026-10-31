@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -114,6 +116,23 @@ function assertNoSerial(value, serials = [registeredSerial, unknownSerial]) {
   const serialized = JSON.stringify(value).toUpperCase();
   for (const serial of serials) assert.ok(!serialized.includes(serial.toUpperCase()), 'Response must not echo the input serial');
   assert.ok(!serialized.includes('FINGERPRINT'), 'Public responses must not disclose the private serial fingerprint');
+}
+
+function legacyModelId(brandId, value) {
+  return `oem-${brandId}-${createHash('sha256').update(value.toUpperCase()).digest('hex').slice(0,24)}`;
+}
+
+function storedRows(dataDir, sql, ...parameters) {
+  const database = new DatabaseSync(path.join(dataDir,'comments.sqlite'));
+  try { return database.prepare(sql).all(...parameters); } finally { database.close(); }
+}
+
+function seedLegacyComment(dataDir, id, modelId, text, createdAt = '2024-01-01T00:00:00Z') {
+  const database = new DatabaseSync(path.join(dataDir,'comments.sqlite'));
+  try {
+    database.prepare('INSERT INTO comments(id,model_id,text,nickname,created_at) VALUES(?,?,?,?,?)')
+      .run(id,modelId,text,'Fixture legacy visitor',createdAt);
+  } finally { database.close(); }
 }
 
 test('unknown serial asks for a brand without inventing a match or echoing the serial', async t => {
@@ -473,4 +492,167 @@ test('unrecognized warranty reason codes are dropped without disclosing provider
   assert.equal(response.body.warranty.status,'unknown');
   assert.equal(response.body.warranty.reasonCode,null);
   assertNoSerial(response.body);
+});
+
+test('model lists return every matching item beyond 75 and still filter by brand and query', async t=>{
+  const f = await fixture(t);
+  const lenovo = Array.from({length:80},(_,number)=>({id:`fixture-many-${number}`,brandId:'lenovo',
+    displayName:`Fixture ${number < 75 ? 'matching' : 'other'} notebook ${number}`,modelCode:`CODE-${String(number).padStart(3,'0')}`}));
+  const hp = Array.from({length:5},(_,number)=>({id:`fixture-hp-many-${number}`,brandId:'hp',displayName:`Fixture matching HP ${number}`,modelCode:`HP-${number}`}));
+  await f.setModels([...lenovo,...hp]);
+  assert.equal((await f.get('/api/models')).body.models.length,85);
+  assert.equal((await f.get('/api/models?brandId=lenovo')).body.models.length,80);
+  assert.equal((await f.get('/api/models?brandId=lenovo&q=matching')).body.models.length,75);
+  assert.deepEqual((await f.get('/api/models?brandId=lenovo&q=CODE-074')).body.models.map(model=>model.id),['fixture-many-74']);
+  assert.deepEqual((await f.get('/api/models?brandId=hp&q=CODE-074')).body.models,[]);
+});
+
+test('new manufacturer models and model comments survive restart without persisting serial, warranty or factory configuration', async t=>{
+  let lookups = 0;
+  const f = await fixture(t,{resolver:async()=>{
+    lookups++;
+    return {device:{displayName:'Fixture persistent OEM notebook',modelCode:'FMPERSIST0001',manufacturerSku:'FMPERS1',machineType:'FMP1',
+      productUrl:`https://support.example/model?private=${encodeURIComponent(encodeURIComponent(unknownSerial))}`,
+      configuration:{cpu:'FIXTURE-PRIVATE-FACTORY-CPU',memory:'FIXTURE-PRIVATE-FACTORY-MEMORY',storage:'FIXTURE-PRIVATE-FACTORY-STORAGE',memorySlotsTotal:2}},
+      warranty:{status:'unknown',endDate:null,coverages:[{name:'FIXTURE-PRIVATE-WARRANTY-DATA',type:'service'}]}};
+  }});
+  const identified = (await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  const id = identified.model.id;
+  assert.equal(identified.status,'matched');
+  const comment = await f.post(`/api/models/${id}/comments`,{text:'Fixture persistent discovered-model comment'});
+  await f.reopen();
+  const found = (await f.get('/api/models?brandId=lenovo&q=FMPERSIST0001')).body.models;
+  assert.equal(found.length,1);
+  assert.equal(found[0].id,id);
+  assert.equal(lookups,1,'Browsing persisted metadata must not trigger another OEM request');
+  const manual = (await f.get(`/api/models/${id}`)).body;
+  assert.equal(manual.model.displayName,'Fixture persistent OEM notebook');
+  assert.equal(manual.model.memorySlotsTotal,null,'Per-device configuration must not become persisted repair metadata');
+  assert.deepEqual(manual.model.sources,[],'An encoded serial-bearing product URL must not persist');
+  assert.equal(manual.warranty,undefined);
+  assert.equal(manual.device,undefined);
+  assert.deepEqual((await f.get(`/api/models/${id}/comments`)).body.comments,[comment.body.comment]);
+  await f.stop();
+  for (const filename of await readdir(f.dataDir)) {
+    const contents = (await readFile(path.join(f.dataDir,filename))).toString('utf8').toUpperCase();
+    for (const privateValue of [unknownSerial,'FIXTURE-PRIVATE-FACTORY-CPU','FIXTURE-PRIVATE-FACTORY-MEMORY',
+      'FIXTURE-PRIVATE-FACTORY-STORAGE','FIXTURE-PRIVATE-WARRANTY-DATA']) assert.ok(!contents.includes(privateValue),filename);
+  }
+});
+
+test('static OEM matches register searchable aliases and recover both legacy hash IDs without rewriting old comments', async t=>{
+  const identity = {displayName:'Fixture original English OEM name',modelCode:'FM42000AAA',manufacturerSku:'FXALIAS1',machineType:'FM42'};
+  const canonical = 'fixture-catalog-chinese';
+  const oldId = legacyModelId('lenovo',identity.modelCode);
+  const skuId = legacyModelId('lenovo',identity.manufacturerSku);
+  const f = await fixture(t,{resolver:async()=>({device:identity,warranty:{status:'unknown',endDate:null,coverages:[]}})});
+  await f.setModels([{id:canonical,brandId:'lenovo',displayName:'测试国行维修机型',modelCode:'PLATFORM-42',manufacturerSku:'FXALIAS1',machineTypes:['FM42']}]);
+  seedLegacyComment(f.dataDir,'fixture-old-model-hash',oldId,'Fixture original model-code hash note');
+  seedLegacyComment(f.dataDir,'fixture-old-sku-hash',skuId,'Fixture original SKU hash note','2024-01-02T00:00:00Z');
+  seedLegacyComment(f.dataDir,'fixture-old-canonical',canonical,'Fixture existing canonical note','2024-01-03T00:00:00Z');
+  const response = (await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  assert.equal(response.model.id,canonical);
+  const search = (await f.get('/api/models?brandId=lenovo&q=original%20English')).body.models;
+  assert.equal(search.length,1);
+  assert.equal(search[0].id,canonical);
+  assert.equal(search[0].displayName,'测试国行维修机型');
+  assert.deepEqual(search[0].matchedIdentity,{displayName:identity.displayName,modelCode:identity.modelCode});
+  assert.equal((await f.get('/api/models?brandId=lenovo&q=FM42000AAA')).body.models[0].id,canonical);
+  for (const id of [canonical,oldId,skuId]) {
+    assert.equal((await f.get(`/api/models/${id}`)).body.model.id,canonical);
+    assert.equal((await f.get(`/api/models/${id}/comments`)).body.comments.length,3);
+  }
+  const posted = await f.post(`/api/models/${oldId}/comments`,{text:'Fixture new comment through legacy alias'});
+  assert.equal(posted.status,201);
+  assert.equal(storedRows(f.dataDir,'SELECT model_id FROM comments WHERE id = ?',posted.body.comment.id)[0].model_id,canonical);
+  assert.equal(storedRows(f.dataDir,'SELECT model_id FROM comments WHERE id = ?','fixture-old-model-hash')[0].model_id,oldId);
+  assert.equal(storedRows(f.dataDir,'SELECT model_id FROM comments WHERE id = ?','fixture-old-sku-hash')[0].model_id,skuId);
+  await f.reopen();
+  for (const id of [canonical,oldId,skuId]) assert.equal((await f.get(`/api/models/${id}/comments`)).body.comments.length,4);
+  assert.equal((await f.get('/api/config')).body.catalogCount,1,'Aliases must not create duplicate list entries');
+});
+
+test('persisted OEM metadata reattaches to later catalog records only through a unique SKU, full code or machine type', async t=>{
+  for (const matchBy of ['sku','code','type']) await t.test(matchBy,async sub=>{
+    const identity = {displayName:'Fixture earlier OEM language name',modelCode:'FM83000AAA',manufacturerSku:'FXLATER1',machineType:'FM83'};
+    const f = await fixture(sub,{resolver:async()=>({device:identity,warranty:{status:'unknown',endDate:null,coverages:[]}})});
+    await f.setModels([]);
+    const first = (await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+    const oldId = first.model.id;
+    const note = await f.post(`/api/models/${oldId}/comments`,{text:'Fixture note predating reviewed catalog'});
+    const canonical = {id:`fixture-later-catalog-${matchBy}`,brandId:'lenovo',displayName:'后续新增的正式中文机型',modelCode:'OTHER-PLATFORM'};
+    if (matchBy === 'sku') canonical.manufacturerSku = identity.manufacturerSku;
+    if (matchBy === 'code') canonical.modelCode = identity.modelCode;
+    if (matchBy === 'type') canonical.machineTypes = [identity.machineType];
+    await f.setModels([canonical]);
+    await f.reopen();
+    assert.equal((await f.get(`/api/models/${oldId}`)).body.model.id,canonical.id);
+    const search = (await f.get('/api/models?brandId=lenovo&q=earlier%20OEM')).body.models;
+    assert.equal(search.length,1);
+    assert.equal(search[0].id,canonical.id);
+    assert.equal(search[0].matchedIdentity.displayName,identity.displayName);
+    assert.deepEqual((await f.get(`/api/models/${canonical.id}/comments`)).body.comments,[note.body.comment]);
+    assert.deepEqual((await f.get(`/api/models/${oldId}/comments`)).body.comments,[note.body.comment]);
+  });
+});
+
+test('a newly ambiguous SKU or machine type revokes the previous catalog association without moving comments', async t=>{
+  for (const matchBy of ['sku','type']) await t.test(matchBy,async sub=>{
+    const identity = {displayName:'Fixture association identity',modelCode:'FM99000AAA',manufacturerSku:matchBy === 'sku' ? 'FXAMBIG1' : null,machineType:'FM99'};
+    const originalId = legacyModelId('lenovo',identity.manufacturerSku || identity.modelCode);
+    const first = {id:`fixture-once-unique-${matchBy}`,brandId:'lenovo',displayName:'Fixture first reviewed model',modelCode:'FIRST-PLATFORM',cpuTim:'Fixture first model material'};
+    const second = {id:`fixture-now-duplicate-${matchBy}`,brandId:'lenovo',displayName:'Fixture second reviewed model',modelCode:'SECOND-PLATFORM',cpuTim:'Fixture second model material'};
+    for (const record of [first,second]) {
+      if (matchBy === 'sku') record.manufacturerSku = identity.manufacturerSku;
+      else record.machineTypes = [identity.machineType];
+    }
+    const f = await fixture(sub,{resolver:async()=>({device:identity,warranty:{status:'unknown',endDate:null,coverages:[]}})});
+    await f.setModels([first]);
+    seedLegacyComment(f.dataDir,`fixture-ambiguous-legacy-${matchBy}`,originalId,'Fixture original dynamic comment');
+    assert.equal((await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body.model.id,first.id);
+    const canonicalNote = await f.post(`/api/models/${first.id}/comments`,{text:'Fixture first canonical-only comment'});
+    await f.setModels([first,second]);
+    await f.reopen();
+    const detached = (await f.get(`/api/models/${originalId}`)).body.model;
+    assert.equal(detached.id,originalId);
+    assert.equal(detached.cpuTim,null);
+    assert.deepEqual((await f.get(`/api/models/${first.id}/comments`)).body.comments,[canonicalNote.body.comment]);
+    assert.deepEqual((await f.get(`/api/models/${second.id}/comments`)).body.comments,[]);
+    assert.equal((await f.get(`/api/models/${originalId}/comments`)).body.comments[0].text,'Fixture original dynamic comment');
+    assert.equal((await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body.model.id,originalId);
+    assert.equal(storedRows(f.dataDir,'SELECT model_id FROM comments WHERE id = ?',`fixture-ambiguous-legacy-${matchBy}`)[0].model_id,originalId);
+  });
+});
+
+test('shared legacy name hashes for different exact SKUs remain ambiguous and cannot merge their comments', async t=>{
+  const sharedName = 'Fixture shared manufacturer model name';
+  const legacyId = legacyModelId('hp',sharedName);
+  let sku = 'FXSPLIT1';
+  const f = await fixture(t,{resolver:async()=>({device:{displayName:sharedName,modelCode:sharedName,manufacturerSku:sku},warranty:{status:'unknown',endDate:null,coverages:[]}})});
+  await f.setModels([
+    {id:'fixture-split-a',brandId:'hp',displayName:'Fixture SKU one',modelCode:'SKU-ONE',manufacturerSku:'FXSPLIT1'},
+    {id:'fixture-split-b',brandId:'hp',displayName:'Fixture SKU two',modelCode:'SKU-TWO',manufacturerSku:'FXSPLIT2'},
+  ]);
+  seedLegacyComment(f.dataDir,'fixture-unknown-shared-legacy',legacyId,'Fixture legacy comment with an ambiguous generic name');
+  assert.equal((await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'hp'})).body.model.id,'fixture-split-a');
+  const firstNote = await f.post('/api/models/fixture-split-a/comments',{text:'Fixture SKU one note'});
+  sku = 'FXSPLIT2';
+  assert.equal((await f.post('/api/identify',{serialNumber:registeredSerial,brandId:'hp'})).body.model.id,'fixture-split-b');
+  const secondNote = await f.post('/api/models/fixture-split-b/comments',{text:'Fixture SKU two note'});
+  assert.deepEqual((await f.get('/api/models/fixture-split-a/comments')).body.comments,[firstNote.body.comment]);
+  assert.deepEqual((await f.get('/api/models/fixture-split-b/comments')).body.comments,[secondNote.body.comment]);
+  assert.equal(storedRows(f.dataDir,'SELECT model_id FROM comments WHERE id = ?','fixture-unknown-shared-legacy')[0].model_id,legacyId);
+  assert.equal((await f.get(`/api/models/${legacyId}`)).status,404,'An unresolved shared hash must not pick one SKU');
+});
+
+test('similar display names alone never promote an OEM record into catalog repair data', async t=>{
+  const identity = {displayName:'Fixture same marketing name',modelCode:'FMTARGET0001',machineType:null};
+  const f = await fixture(t,{resolver:async()=>({device:identity,warranty:{status:'unknown',endDate:null,coverages:[]}})});
+  await f.setModels([]);
+  const first = (await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  await f.setModels([{id:'fixture-similar-name-only',brandId:'lenovo',displayName:identity.displayName,modelCode:'FMTARGET0002',cpuTim:'Fixture unrelated material'}]);
+  await f.reopen();
+  const after = (await f.get(`/api/models/${first.model.id}`)).body.model;
+  assert.equal(after.id,first.model.id);
+  assert.equal(after.cpuTim,null);
 });

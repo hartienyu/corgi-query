@@ -14,7 +14,6 @@
     resources: $('resources-list'), sourcesDetails: $('sources-details'), specDetails: $('spec-details'), sources: $('sources-list'), comments: $('comments-list'), commentForm: $('comment-form'), commentText: $('comment-text'), commentMessage: $('comment-message'), commentSubmit: $('comment-submit')
   };
   const state = { brands: [], configLoaded: false, version: 0, brandId: '', model: null, device: null, warranty: null, imageKind: 'screws', matchMode: '', queryBusy: false, commentBusy: false, commentRequest: 0 };
-  const modelSearchCache = new Map();
   const modelCache = new Map();
   const commentsCache = new Map();
   const controllers = { identify: null, models: null, model: null, comments: null };
@@ -193,24 +192,21 @@
     controllers.models?.abort();
     const controller = new AbortController(); controllers.models = controller;
     const brandId = state.brandId;
-    const cacheKey = `${brandId}:${query}`;
-    ui.pickerMessage.textContent = '正在读取型号资料…'; ui.modelOptions.replaceChildren();
+    ui.pickerMessage.hidden = false; ui.pickerMessage.textContent = '正在读取型号资料…'; ui.modelOptions.replaceChildren();
     try {
-      let models = modelSearchCache.get(cacheKey);
-      if (!models) {
-        const params = new URLSearchParams({ brandId, q: query });
-        const data = await api(`/api/models?${params}`, {}, controller);
-        models = Array.isArray(data.models) ? data.models.filter(model => model?.id && model.brandId === brandId) : [];
-        if (controller.signal.aborted) return;
-        modelSearchCache.set(cacheKey, models);
-      }
+      const params = new URLSearchParams({ brandId, q: query });
+      const data = await api(`/api/models?${params}`, {}, controller);
+      const models = Array.isArray(data.models) ? data.models.filter(model => model?.id && model.brandId === brandId) : [];
       if (version !== state.version || controller !== controllers.models || controller.signal.aborted || brandId !== state.brandId || ui.picker.hidden) return;
       ui.modelOptions.replaceChildren();
-      ui.pickerMessage.textContent = models.length ? `显示 ${models.length} 条资料${models.length === 30 ? '，可搜索更多型号' : ''}` : query ? '未找到对应型号，可更换关键词。' : '该品牌暂未收录型号资料。';
+      ui.pickerMessage.textContent = models.length ? '' : query ? '未找到对应型号，可更换关键词。' : '该品牌暂未收录型号资料。';
+      ui.pickerMessage.hidden = models.length > 0;
+      const options = document.createDocumentFragment();
       for (const model of models) {
         const button = element('button', 'model-option'); button.type = 'button';
         const labels = element('span'); labels.append(element('span', 'model-option-title', model.displayName || model.modelCode || '未命名型号'));
-        const detail = [model.modelCode, model.year].filter(Boolean).join(' · ');
+        const alias = model.matchedIdentity;
+        const detail = [alias?.displayName && alias.displayName !== model.displayName ? alias.displayName : '', alias?.modelCode || model.modelCode, model.year].filter(Boolean).join(' · ');
         if (detail) labels.append(element('span', 'model-option-meta', detail));
         button.append(labels, element('span', 'model-option-arrow', '›'));
         button.addEventListener('click', () => {
@@ -221,8 +217,9 @@
           state.device = null; state.warranty = null;
           selectModel(model.id, 'catalog', nextVersion);
         });
-        ui.modelOptions.append(button);
+        options.append(button);
       }
+      ui.modelOptions.append(options);
     } catch (error) {
       if (version === state.version && controller === controllers.models && (!controller.signal.aborted || error.isTimeout)) ui.pickerMessage.textContent = errorMessage(error);
     }
@@ -395,14 +392,15 @@
   }
   async function loadComments(modelId, version) {
     const cached = commentsCache.get(modelId);
-    if (cached) { renderComments(cached); return; }
-    ui.comments.replaceChildren(element('p', 'muted-empty', '正在读取维修补充…'));
+    if (cached) renderComments(cached);
+    else ui.comments.replaceChildren(element('p', 'muted-empty', '正在读取维修补充…'));
     const controller = new AbortController(); controllers.comments = controller;
     try {
       const data = await api(`/api/models/${encodeURIComponent(modelId)}/comments`, {}, controller);
       if (version !== state.version || state.model?.id !== modelId) return;
       const received = Array.isArray(data.comments) ? data.comments : [];
-      const comments = [...new Map([...(commentsCache.get(modelId) || []), ...received].map(comment => [comment.id, comment])).values()];
+      const comments = [...new Map([...received, ...(commentsCache.get(modelId) || [])].map(comment => [comment.id, comment])).values()]
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).slice(0, 20);
       commentsCache.set(modelId, comments); renderComments(comments);
     } catch (error) { if (version === state.version && state.model?.id === modelId) ui.comments.replaceChildren(element('p', 'muted-empty', errorMessage(error))); }
   }
