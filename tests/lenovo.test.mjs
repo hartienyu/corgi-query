@@ -100,7 +100,7 @@ test('Lenovo normalizes verified identity and keeps hardware expiry separate fro
   ]);
 });
 
-test('Lenovo missing hardware summary keeps overall warranty unknown and preserves individual coverages', async ()=>{
+test('Lenovo derives main hardware coverage from explicit service classes when baseinfo is absent', async ()=>{
   const warranty = warrantyFixture();
   warranty.baseinfo = [];
   const extension = warranty.detailinfo.other[0];
@@ -108,15 +108,87 @@ test('Lenovo missing hardware summary keeps overall warranty unknown and preserv
   extension.EndDate = '2028-01-14';
   extension.PartEndDate = '2028-01-14 00:00:00';
   const result = await resolverWith({warranty})({serialNumber:syntheticSerial,brandId:'lenovo'});
-  assert.equal(result.warranty.status,'unknown');
+  assert.equal(result.warranty.status,'active');
   assert.equal(result.warranty.startDate,'2020-12-16');
-  assert.equal(result.warranty.endDate,null);
+  assert.equal(result.warranty.endDate,'2028-01-14');
   assert.deepEqual(result.warranty.coverages.map(item=>[item.name,item.type,item.status,item.startDate,item.endDate]),[
     ['笔记本标准服务','base','expired','2020-12-16','2022-01-14'],
     ['整机延保（不含电池）','extension','active','2022-01-15','2028-01-14'],
     ['软件咨询服务','service','active','2020-12-16','2041-01-14'],
   ]);
   assert.equal(result.warranty.coverages[1].parts.endDate,'2028-01-14');
+});
+
+test('Lenovo main service excludes accidental cover and long software regardless of response order', async ()=>{
+  for (const reverse of [false,true]) {
+    const warranty = warrantyFixture();
+    // The actual public API shape can put the accidental-cover date in this
+    // generic summary, while the website rebuilds main service from details.
+    warranty.baseinfo[0].EndDate = '2024-01-07';
+    const base = warranty.detailinfo.warranty[0];
+    Object.assign(base,{StartDate:'2023-06-08',EndDate:'2024-07-07',
+      PartStartDate:'2023-06-08 00:00:00',PartEndDate:'2024-07-07 00:00:00',
+      LaborStartDate:'2023-06-08 00:00:00',LaborEndDate:'2024-07-07 00:00:00'});
+    const extension = warranty.detailinfo.other[0];
+    Object.assign(extension,{StartDate:'2024-07-08',EndDate:'2025-07-07',
+      PartStartDate:'2024-07-08 00:00:00',PartEndDate:'2025-07-07 00:00:00'});
+    const accidental = {ServiceProductName:'消费笔记本6个月保障服务',ServiceProductSmallClass:'意外保',type:2,
+      StartDate:'2023-06-08',EndDate:'2024-01-07',PartStartDate:'2023-06-08 00:00:00',PartEndDate:'2024-01-07 00:00:00'};
+    warranty.detailinfo.other.push(accidental);
+    warranty.detailinfo.other[1].EndDate = '2043-07-07';
+    warranty.baseinfo.push({...extension,category:2},{...accidental,category:0});
+    if (reverse) {
+      warranty.baseinfo.reverse();
+      warranty.detailinfo.other.reverse();
+    }
+    const result = await resolverWith({warranty})({serialNumber:syntheticSerial});
+    assert.equal(result.warranty.startDate,'2023-06-08');
+    assert.equal(result.warranty.endDate,'2025-07-07');
+    assert.equal(result.warranty.status,'expired');
+    assert.equal(result.warranty.coverages.find(item=>item.name === '消费笔记本6个月保障服务').endDate,'2024-01-07');
+    assert.equal(result.warranty.coverages.find(item=>item.name === '软件咨询服务').endDate,'2043-07-07');
+  }
+});
+
+test('Lenovo does not promote later accidental, software, added-part or out-of-warranty services into main warranty', async ()=>{
+  const warranty = warrantyFixture();
+  const row = (name,serviceClass) => ({ServiceProductName:name,ServiceProductSmallClass:serviceClass,type:0,
+    StartDate:'2020-12-16',EndDate:'2049-01-14',PartStartDate:'2020-12-16 00:00:00',PartEndDate:'2049-01-14 00:00:00'});
+  warranty.detailinfo.other.push(row('意外保障','意外保'),row('软件保障','消费特色产品延保类'),
+    row('原厂部件加装服务','EB延保类'),row('保外维修服务','基础服务'),
+    {...row('无部件或人工期限的泛服务','基础服务'),PartStartDate:null,PartEndDate:null});
+  const result = await resolverWith({warranty})({serialNumber:syntheticSerial});
+  assert.equal(result.warranty.endDate,'2023-01-14');
+  assert.equal(result.warranty.status,'expired');
+  assert.equal(result.warranty.coverages.filter(item=>item.endDate === '2049-01-14').length,5);
+  assert.equal(result.warranty.coverages.find(item=>item.name === '软件保障').type,'service');
+});
+
+test('Lenovo generic dates without any Part or Labor coverage do not establish main warranty', async ()=>{
+  const warranty = {baseinfo:[{ServiceProductName:'保修服务',category:0,type:0,EndDate:'2049-01-14'}],
+    detailinfo:{warranty:[],onsite:[],other:[{ServiceProductName:'泛服务',ServiceProductSmallClass:'基础服务',
+      StartDate:'2020-12-16',EndDate:'2049-01-14',type:0}]}};
+  const result = await resolverWith({warranty})({serialNumber:syntheticSerial});
+  assert.equal(result.warranty.status,'unknown');
+  assert.equal(result.warranty.startDate,null);
+  assert.equal(result.warranty.endDate,null);
+  assert.equal(result.warranty.coverages[0].endDate,'2049-01-14');
+});
+
+test('Lenovo main warranty requires a complete Part pair or a complete Labor pair from the same service', async ()=>{
+  const row = fields => ({ServiceProductName:'Fixture hardware service',ServiceProductSmallClass:'EB延保类',type:0,...fields});
+  const warranty = {baseinfo:[],detailinfo:{warranty:[],onsite:[],other:[
+    row({PartStartDate:'2020-01-01'}),row({PartEndDate:'2049-01-01'}),
+    row({PartStartDate:'2020-01-01',LaborEndDate:'2049-01-01'}),
+  ]}};
+  const incomplete = await resolverWith({warranty})({serialNumber:syntheticSerial});
+  assert.equal(incomplete.warranty.status,'unknown');
+  assert.equal(incomplete.warranty.startDate,null);
+  assert.equal(incomplete.warranty.endDate,null);
+  warranty.detailinfo.other.push(row({PartStartDate:'2020-01-01',LaborStartDate:'2030-01-01',LaborEndDate:'2031-01-01'}));
+  const labor = await resolverWith({warranty})({serialNumber:syntheticSerial});
+  assert.equal(labor.warranty.startDate,'2030-01-01');
+  assert.equal(labor.warranty.endDate,'2031-01-01');
 });
 
 test('Lenovo retains identified model when only warranty API requires authorization', async ()=>{

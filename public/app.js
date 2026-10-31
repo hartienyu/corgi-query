@@ -271,7 +271,11 @@
   function textValue(value) { return typeof value === 'string' && value.trim() ? value : '待确认'; }
   function shortValue(value) { return typeof value === 'string' && value.trim() ? value.split(/[（(；;]/, 1)[0].trim() || value.trim() : ''; }
   function shortMaterial(value) { return shortValue(value) || '待确认'; }
-  function slotValue(value, type) { return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? `${value} 个${shortValue(type) ? ' ' + shortValue(type) : ''}` : '待确认'; }
+  function slotValue(value, type) {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return '待确认';
+    const label = shortValue(type).replace(new RegExp(`^${value}\\s*个\\s*`), '');
+    return `${value} 个${label ? ' ' + label : ''}`;
+  }
   function connectorLabel(connector) {
     if (typeof connector === 'string') return textValue(connector);
     if (connector && typeof connector === 'object') return textValue(connector.label || connector.name || connector.type);
@@ -305,7 +309,7 @@
   function renderWarranty() {
     const warranty = state.matchMode === 'catalog' ? null : state.warranty;
     const labels = { active: '保修中', expired: '已过保', unknown: '状态待确认' };
-    ui.warrantySummary.textContent = state.matchMode === 'catalog' ? '保修：待官网核验' : warranty?.reasonCode === 'verification_required' ? '保修：需官网验证' : warranty ? `${labels[warranty.status] || labels.unknown}${warranty.endDate ? ' · ' + warranty.endDate + ' 到期' : ''}` : '保修：暂未查到';
+    ui.warrantySummary.textContent = state.matchMode === 'catalog' ? '保修：待官网核验' : warranty?.reasonCode === 'verification_required' ? '保修：官网查看' : warranty ? `${labels[warranty.status] || labels.unknown}${warranty.endDate ? ' · ' + warranty.endDate + ' 到期' : ''}` : '保修：暂未查到';
     ui.warrantyCoverages.replaceChildren(); ui.warrantyDetails.open = false;
     const coverages = Array.isArray(warranty?.coverages) ? warranty.coverages : [];
     ui.warrantyDetails.hidden = !coverages.length;

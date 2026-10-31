@@ -4,6 +4,8 @@
 const ORIGIN = 'https://newsupport.lenovo.com.cn';
 const WARRANTY_PAGE = `${ORIGIN}/guardeploySearch.html`;
 const CONFIGURATION_PAGE = `${ORIGIN}/deviceDeploy.html`;
+const MAIN_SERVICE_CLASSES = new Set(['基础服务', 'EB延保类', 'EB上门类', '延保类', '延保类服务',
+  '上门类', '延保及上门类服务', '部件延保及上门类服务', 'SB延保类']);
 
 function text(value, limit = 500) {
   return typeof value === 'string' && value.trim() ? value.trim().slice(0, limit) : null;
@@ -24,8 +26,10 @@ function officialStatus(value) {
 
 function hardwareExtension(item) {
   // Some software/telephone subscriptions are also called 延保类. Only explicit
-  // parts coverage permits treating an "other" entry as a hardware extension.
-  return /延保/.test(text(item.ServiceProductSmallClass) || '') &&
+  // hardware-service classes and parts dates establish a hardware extension.
+  const serviceClass = text(item.ServiceProductSmallClass)?.replace(/\r?\n/g, '') || '';
+  return MAIN_SERVICE_CLASSES.has(serviceClass) && /延保/.test(serviceClass) &&
+    !/部件加装|保外维修/.test(text(item.ServiceProductName) || '') &&
     Boolean(isoDate(item.PartStartDate) && isoDate(item.PartEndDate));
 }
 
@@ -89,16 +93,27 @@ function normalizeWarranty(data, checkedAt) {
       });
     }
   }
-  const base = coverages.filter(item => item.type === 'base');
-  const starts = base.map(item => item.startDate).filter(Boolean).sort();
-  // The category=0 "保修服务" entry is the website's explicit hardware summary.
-  // Never use max(all coverages): a software consultation service may run decades.
-  const summary = (Array.isArray(data.baseinfo) ? data.baseinfo : []).find(item =>
-    item && item.category === 0 && text(item.ServiceProductName) === '保修服务');
+  // The official deviceGuarantee client computes 主要服务保修期 from these
+  // exact service classes. baseinfo.category=0 can instead contain the expiry
+  // of accidental-damage cover, so it is not a trustworthy hardware summary.
+  const main = ['warranty', 'onsite', 'other'].flatMap(group => Array.isArray(details[group]) ? details[group] : [])
+    .filter(item => item && MAIN_SERVICE_CLASSES.has(text(item.ServiceProductSmallClass)?.replace(/\r?\n/g, '')) &&
+      !/部件加装|保外维修/.test(text(item.ServiceProductName) || ''))
+    .flatMap(item => {
+      const parts = {startDate:isoDate(item.PartStartDate), endDate:isoDate(item.PartEndDate)};
+      const labor = {startDate:isoDate(item.LaborStartDate), endDate:isoDate(item.LaborEndDate)};
+      const completePair = dates => dates.startDate && dates.endDate && dates.startDate <= dates.endDate;
+      const dates = completePair(parts) ? parts : completePair(labor) ? labor : null;
+      return dates ? [{...dates, status:officialStatus(item.type)}] : [];
+    });
+  const startDate = main.map(item => item.startDate).filter(Boolean).sort()[0] || null;
+  const endDate = main.map(item => item.endDate).filter(Boolean).sort().at(-1) || null;
+  const statuses = new Set(main.filter(item => item.endDate === endDate).map(item => item.status));
+  const complete = Boolean(startDate && endDate && startDate <= endDate);
   return {
-    status: summary ? officialStatus(summary.type) : 'unknown',
-    startDate: starts[0] || null,
-    endDate: isoDate(summary?.EndDate),
+    status: complete && statuses.size === 1 ? [...statuses][0] : 'unknown',
+    startDate,
+    endDate: complete ? endDate : null,
     coverages,
     checkedAt,
     sourceUrl: WARRANTY_PAGE,
