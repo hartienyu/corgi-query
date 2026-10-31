@@ -64,6 +64,7 @@ function publicModel(value, brands) {
     id: value.id, brandId: value.brandId,
     displayName: cleanText(value.displayName, 180) || value.id,
     modelCode: cleanText(value.modelCode, 100), year: Number.isInteger(value.year) ? value.year : null,
+    manufacturerSku: cleanText(value.manufacturerSku, 40),
     configurationScope: cleanText(value.configurationScope, 600),
     machineTypes: Array.isArray(value.machineTypes) ? value.machineTypes.filter(v => typeof v === 'string' && /^[A-Z0-9-]{2,40}$/i.test(v)).map(v => v.toUpperCase()).slice(0, 30) : [],
     cpuTim: cleanText(value.cpuTim, 180), gpuTim: cleanText(value.gpuTim, 180),
@@ -87,6 +88,26 @@ function providerUrl(value, serial) {
   try { return url && !decodeURIComponent(url).toUpperCase().includes(serial) ? url : null; } catch { return null; }
 }
 
+function publicConfiguration(value, serial) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return {
+    cpu: providerText(value.cpu, serial, 240), gpu: providerText(value.gpu, serial, 240),
+    memory: providerText(value.memory, serial, 240), storage: providerText(value.storage, serial, 500),
+    memorySlotsTotal: Number.isInteger(value.memorySlotsTotal) && value.memorySlotsTotal >= 0 && value.memorySlotsTotal <= 16 ? value.memorySlotsTotal : null,
+    sourceUrl: providerUrl(value.sourceUrl, serial), checkedAt: new Date().toISOString()
+  };
+}
+
+function publicOfficialWarranty(value, serial, brandId, manufacturerSku) {
+  if (brandId !== 'hp' || !value || typeof value !== 'object') return null;
+  const fields = { seriesId: providerText(value.seriesId, serial, 20), modelId: providerText(value.modelId, serial, 20),
+    slug: providerText(value.slug, serial, 200), sku: providerText(value.sku, serial, 16) };
+  if (!/^\d{3,20}$/.test(fields.seriesId || '') || !/^\d{3,20}$/.test(fields.modelId || '') ||
+      !/^[a-z0-9][a-z0-9.-]{0,199}$/.test(fields.slug || '') || fields.slug.includes('..') ||
+      !/^[A-Z0-9]{6,16}$/.test(fields.sku || '') || fields.sku !== manufacturerSku?.toUpperCase()) return null;
+  return fields;
+}
+
 function publicWarranty(value, serial) {
   if (!value || typeof value !== 'object') return null;
   const date = v => {
@@ -105,6 +126,7 @@ function publicWarranty(value, serial) {
     onsite: { startDate: date(item?.onsite?.startDate), endDate: date(item?.onsite?.endDate) }
   })) : [];
   return { status: status(value.status), startDate: date(value.startDate), endDate: date(value.endDate), coverages,
+    reasonCode: value.reasonCode === 'verification_required' ? 'verification_required' : null,
     checkedAt: new Date().toISOString(), sourceUrl: providerUrl(value.sourceUrl, serial) };
 }
 
@@ -224,15 +246,19 @@ export async function createApp(options = {}) {
           const modelCode = providerText(device?.modelCode, serialNumber, 100);
           const deviceName = providerText(device?.displayName, serialNumber, 180);
           const machineType = providerText(device?.machineType, serialNumber, 40);
+          const manufacturerSku = providerText(device?.manufacturerSku, serialNumber, 40);
           let model = resolved?.modelId ? models.find(item => item.id === resolved.modelId && item.brandId === brandId) : null;
           if (!model && modelCode && deviceName) {
-            const matches = models.filter(item => item.brandId === brandId && (item.modelCode?.toUpperCase() === modelCode.toUpperCase() ||
-              (machineType && item.machineTypes.includes(machineType.toUpperCase()))));
+            const brandModels = models.filter(item => item.brandId === brandId);
+            const skuMatches = manufacturerSku ? brandModels.filter(item => item.manufacturerSku?.toUpperCase() === manufacturerSku.toUpperCase()) : [];
+            const matches = skuMatches.length ? skuMatches : brandModels.filter(item =>
+              (!manufacturerSku || !item.manufacturerSku) && (item.modelCode?.toUpperCase() === modelCode.toUpperCase() ||
+                (machineType && item.machineTypes.includes(machineType.toUpperCase()))));
             if (matches.length === 1) model = matches[0];
             else {
-              const id = `oem-${brandId}-${createHash('sha256').update(modelCode.toUpperCase()).digest('hex').slice(0, 24)}`;
+              const id = `oem-${brandId}-${createHash('sha256').update((manufacturerSku || modelCode).toUpperCase()).digest('hex').slice(0, 24)}`;
               const productUrl = providerUrl(device.productUrl, serialNumber);
-              model = publicModel({ id, brandId, displayName: deviceName, modelCode,
+              model = publicModel({ id, brandId, displayName: deviceName, modelCode, manufacturerSku,
                 configurationScope: '厂商序列号查询返回的型号；维修用料与插槽资料尚待补充。',
                 sources: productUrl ? [{ title: '厂商产品资料', url: productUrl }] : [], verificationStatus: 'reference' }, brands);
               if (discoveredModels.size >= 3000) discoveredModels.delete(discoveredModels.keys().next().value);
@@ -240,7 +266,9 @@ export async function createApp(options = {}) {
             }
           }
           if (model) return json(res, 200, { status: 'matched', brandId, model,
-            device: deviceName && modelCode ? { displayName: deviceName, modelCode, machineType } : null,
+            device: deviceName && modelCode ? { displayName: deviceName, modelCode, machineType, manufacturerSku,
+              officialWarranty: publicOfficialWarranty(device.officialWarranty, serialNumber, brandId, manufacturerSku),
+              configuration: publicConfiguration(device.configuration, serialNumber) } : null,
             warranty, matchMethod: 'manufacturer' });
           if (match) {
             model = models.find(item => item.id === match.modelId && item.brandId === match.brandId);

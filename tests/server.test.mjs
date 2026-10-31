@@ -69,6 +69,9 @@ async function fixture(t, extra = {}) {
   return {
     dataDir,
     fingerprint: value => app.fingerprint(value),
+    async setModels(models) {
+      await writeFile(files.catalogPath, JSON.stringify({models}));
+    },
     async register(serial = registeredSerial, brandId = 'asus', modelId = modelA) {
       await writeFile(files.serialIndexPath, JSON.stringify({ mappings: [
         { fingerprint: app.fingerprint(serial), brandId, modelId }
@@ -330,5 +333,144 @@ test('manufacturer public fields drop any accidental serial-bearing text or link
   assert.equal(response.body.warranty.sourceUrl, null);
   assert.equal(response.body.warranty.coverages[0].description, null);
   assert.deepEqual(response.body.model.sources, []);
+  assertNoSerial(response.body);
+});
+
+test('manufacturer SKU takes precedence over shared names and ignores another brand with the same SKU', async t=>{
+  const manufacturerSku = 'FXSKUA1';
+  const sharedName = 'Fixture HP 16.1 Laptop';
+  const f = await fixture(t, {resolver:async()=>({
+    device:{displayName:sharedName,modelCode:sharedName,manufacturerSku},
+    warranty:{status:'unknown',startDate:null,endDate:null,coverages:[]},
+  })});
+  await f.setModels([
+    {id:'fixture-hp-sku-a',brandId:'hp',displayName:'Fixture HP exact SKU',modelCode:sharedName,manufacturerSku:'fxskua1',cpuTim:'Fixture SKU A material'},
+    {id:'fixture-hp-sku-b',brandId:'hp',displayName:'Fixture HP other SKU',modelCode:sharedName,manufacturerSku:'FXSKUB2',cpuTim:'Fixture SKU B material'},
+    {id:'fixture-other-brand-sku-a',brandId:'lenovo',displayName:'Fixture other brand',modelCode:sharedName,manufacturerSku,cpuTim:'Fixture other brand material'},
+  ]);
+  const response = await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'hp'});
+  assert.equal(response.body.status,'matched');
+  assert.equal(response.body.model.id,'fixture-hp-sku-a');
+  assert.equal(response.body.model.cpuTim,'Fixture SKU A material');
+  assert.equal(response.body.device.manufacturerSku,manufacturerSku);
+  assertNoSerial(response.body);
+});
+
+test('a known different SKU cannot match just because its model name is shared', async t=>{
+  const sharedName = 'Fixture HP shared model name';
+  const f = await fixture(t,{resolver:async()=>({
+    device:{displayName:sharedName,modelCode:sharedName,manufacturerSku:'FXSKUA1'},
+    warranty:{status:'unknown',endDate:null,coverages:[]},
+  })});
+  await f.setModels([
+    {id:'fixture-hp-wrong-known-sku',brandId:'hp',displayName:sharedName,modelCode:sharedName,manufacturerSku:'FXSKUB2',cpuTim:'Fixture material for a different SKU'},
+  ]);
+  const response = await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'hp'});
+  assert.equal(response.body.status,'matched');
+  assert.notEqual(response.body.model.id,'fixture-hp-wrong-known-sku');
+  assert.equal(response.body.model.cpuTim,null);
+  assert.equal(response.body.device.manufacturerSku,'FXSKUA1');
+  assertNoSerial(response.body);
+});
+
+test('multiple same-brand exact SKU records remain ambiguous instead of picking repair data arbitrarily', async t=>{
+  const f = await fixture(t,{resolver:async()=>({
+    device:{displayName:'Fixture HP manufacturer name',modelCode:'Fixture HP manufacturer name',manufacturerSku:'FXSKUA1'},
+    warranty:{status:'unknown',endDate:null,coverages:[]},
+  })});
+  await f.setModels([
+    {id:'fixture-hp-duplicate-a',brandId:'hp',displayName:'Fixture A',modelCode:'FIXA',manufacturerSku:'FXSKUA1',cpuTim:'Fixture A material'},
+    {id:'fixture-hp-duplicate-b',brandId:'hp',displayName:'Fixture B',modelCode:'FIXB',manufacturerSku:'FXSKUA1',cpuTim:'Fixture B material'},
+  ]);
+  const response = await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'hp'});
+  assert.equal(response.body.status,'matched');
+  assert.ok(!['fixture-hp-duplicate-a','fixture-hp-duplicate-b'].includes(response.body.model.id));
+  assert.equal(response.body.model.cpuTim,null);
+  assertNoSerial(response.body);
+});
+
+test('factory configuration is whitelisted, preserves explicit zero RAM slots and never supplies SSD slots', async t=>{
+  const f = await fixture(t,{resolver:async()=>({
+    device:{displayName:'Fixture factory notebook',modelCode:'FIXTURE-FACTORY-MTM',configuration:{
+      cpu:`Accidental serial ${unknownSerial}`,gpu:'Fixture OEM GPU',memory:'16GB(8GB*2)',storage:'512GB M.2 SSD',
+      memorySlotsTotal:0,ssdSlotsTotal:512,storageInterfacesTotal:2,memorySlotsFree:42,
+      serialNumber:unknownSerial,token:'FIXTURE-PRIVATE-TOKEN',checkedAt:unknownSerial,
+      sourceUrl:`https://support.example/config?sn=${unknownSerial}`,
+    }},
+    warranty:{status:'unknown',endDate:null,coverages:[]},
+  })});
+  const response = await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
+  assert.equal(response.body.status,'matched');
+  const config = response.body.device.configuration;
+  assert.deepEqual(Object.keys(config).sort(),['cpu','gpu','memory','storage','memorySlotsTotal','sourceUrl','checkedAt'].sort());
+  assert.equal(config.cpu,null);
+  assert.equal(config.gpu,'Fixture OEM GPU');
+  assert.equal(config.memory,'16GB(8GB*2)');
+  assert.equal(config.storage,'512GB M.2 SSD');
+  assert.equal(config.memorySlotsTotal,0);
+  assert.equal(config.sourceUrl,null);
+  assert.ok(Number.isFinite(Date.parse(config.checkedAt)));
+  assert.equal(response.body.model.memorySlotsTotal,null,'OEM count stays in device configuration instead of mutating catalog data');
+  assert.equal(response.body.model.ssdSlotsTotal,null,'Storage capacity and generic interfaces cannot become M.2 slot count');
+  assert.ok(!JSON.stringify(response.body).includes('FIXTURE-PRIVATE-TOKEN'));
+  assertNoSerial(response.body);
+});
+
+test('HP official warranty metadata allows a 16.1 slug, strips unknown fields and preserves the verification notice', async t=>{
+  const metadata = {seriesId:'1234567',modelId:'7654321',slug:'fixture-hp-16.1-inch-laptop',sku:'FXSKUA1'};
+  const f = await fixture(t,{resolver:async()=>({
+    device:{displayName:'Fixture HP laptop',modelCode:'Fixture HP laptop',manufacturerSku:'FXSKUA1',officialWarranty:{
+      ...metadata,serialNumber:unknownSerial,url:`https://not-official.example/${unknownSerial}`,token:'FIXTURE-PRIVATE-TOKEN',
+    }},
+    warranty:{status:'unknown',startDate:null,endDate:null,coverages:[],reasonCode:'verification_required',sourceUrl:'https://support.hp.com/cn-zh/check-warranty'},
+  })});
+  const response = await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'hp'});
+  assert.equal(response.body.status,'matched');
+  assert.deepEqual(response.body.device.officialWarranty,metadata);
+  assert.equal(response.body.warranty.status,'unknown');
+  assert.equal(response.body.warranty.endDate,null);
+  assert.equal(response.body.warranty.reasonCode,'verification_required');
+  assert.ok(!JSON.stringify(response.body).includes('FIXTURE-PRIVATE-TOKEN'));
+  assertNoSerial(response.body);
+  const manual = await f.get(`/api/models/${response.body.model.id}`);
+  assert.equal(manual.body.device,undefined);
+  assert.equal(manual.body.warranty,undefined);
+  assert.equal(manual.body.matchMethod,undefined);
+});
+
+test('HP official warranty metadata rejects malicious paths, serial-bearing fields and use on another brand', async t=>{
+  const syntheticHpSerial = 'HPTEST1234';
+  let brandId = 'hp';
+  let metadata;
+  const valid = {seriesId:'1234567',modelId:'7654321',slug:'fixture-hp-16.1-inch-laptop',sku:'FXSKUA1'};
+  const f = await fixture(t,{resolver:async()=>({
+    device:{displayName:'Fixture warranty target',modelCode:'FIXTURE-WARRANTY-TARGET',manufacturerSku:'FXSKUA1',officialWarranty:metadata},
+    warranty:{status:'unknown',endDate:null,reasonCode:'verification_required',coverages:[]},
+  })});
+  for (const change of [
+    {slug:'../outside'}, {slug:'fixture..outside'}, {slug:'fixture%2foutside'},
+    {slug:'https://not-official.example'}, {slug:`fixture-${syntheticHpSerial.toLowerCase()}`},
+    {sku:'FXSKUB2'}, {sku:syntheticHpSerial}, {seriesId:syntheticHpSerial}, {modelId:syntheticHpSerial},
+  ]) {
+    metadata = {...valid,...change};
+    const response = await f.post('/api/identify',{serialNumber:syntheticHpSerial,brandId});
+    assert.equal(response.body.status,'matched');
+    assert.equal(response.body.device.officialWarranty,null);
+    assertNoSerial(response.body,[syntheticHpSerial]);
+  }
+  brandId = 'lenovo'; metadata = valid;
+  const anotherBrand = await f.post('/api/identify',{serialNumber:syntheticHpSerial,brandId});
+  assert.equal(anotherBrand.body.device.officialWarranty,null);
+  assertNoSerial(anotherBrand.body,[syntheticHpSerial]);
+});
+
+test('unrecognized warranty reason codes are dropped without disclosing provider details', async t=>{
+  const f = await fixture(t,{resolver:async()=>({
+    device:{displayName:'Fixture warranty notice notebook',modelCode:'FIXTURE-NOTICE-MTM'},
+    warranty:{status:'unknown',endDate:null,coverages:[],reasonCode:`PRIVATE-${unknownSerial}`},
+  })});
+  const response = await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'hp'});
+  assert.equal(response.body.warranty.status,'unknown');
+  assert.equal(response.body.warranty.reasonCode,null);
   assertNoSerial(response.body);
 });

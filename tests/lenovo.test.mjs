@@ -40,28 +40,54 @@ function warrantyFixture() {
   };
 }
 
-function resolverWith({machine=syntheticMachine, warranty=warrantyFixture(), machineStatus=200, warrantyStatus=200, onRequest} = {}) {
+function configurationFixture() {
+  const row = (name, notes) => ({material_code:'82ZZ000AAA', material_name:name, material_notes:notes, material_number:'1'});
+  return [
+    {type_name:'CPU',data:[row('101.CPU型号','Synthetic Ryzen 5 CPU')]},
+    {type_name:'存储设备',data:[
+      row('108.标配内存','16GB(8GB*2)，DDR4 3200MHz'),
+      row('110.支持最大内存','64GB'),
+      row('111.硬盘','M.2 2280 NVME 512GB固态硬盘'),
+      row('141.内存接口数量','内存插槽数量：2'),
+      row('142.硬盘接口数量','硬盘插槽数量：2'),
+    ]},
+    {type_name:'主板接口',data:[row('117.集成显卡','Synthetic integrated GPU')]},
+    {type_name:'显卡',data:[row('118.独立显卡','Synthetic discrete GPU')]},
+  ];
+}
+
+function resolverWith({machine=syntheticMachine, warranty=warrantyFixture(), configuration=configurationFixture(), machineStatus=200, warrantyStatus=200, configurationStatus=200, onRequest} = {}) {
   return createLenovoResolver({fetchImpl:async (input, options)=>{
     const url = new URL(input);
     const isMachine = url.pathname === '/api/machine/getmachineinfo';
+    const isConfiguration = url.pathname === '/api/SupportMachine/ConfigListInfo';
     assert.equal(url.origin,'https://newsupport.lenovo.com.cn');
     assert.equal(options.redirect,'error');
     assert.equal(options.headers.Accept,'application/json');
     assert.equal(url.searchParams.get('sn') || url.pathname.split('/')[3],syntheticSerial);
     onRequest?.(url, options);
-    const status = isMachine ? machineStatus : warrantyStatus;
-    return Response.json(status === 200 ? {statusCode:200, message:'success', data:isMachine ? machine : warranty} : {Message:'Access denied'}, {status});
+    const status = isMachine ? machineStatus : isConfiguration ? configurationStatus : warrantyStatus;
+    return Response.json(status === 200 ? {statusCode:200, message:'success', data:isMachine ? machine : isConfiguration ? configuration : warranty} : {Message:'Access denied'}, {status});
   }});
 }
 
 test('Lenovo normalizes verified identity and keeps hardware expiry separate from long software services', async ()=>{
   let calls = 0;
   const result = await resolverWith({onRequest:()=>calls++})({serialNumber:syntheticSerial,brandId:'lenovo'});
-  assert.equal(calls,2);
-  assert.deepEqual(result.device,{
+  assert.equal(calls,3);
+  const {configuration,...device} = result.device;
+  assert.deepEqual(device,{
     displayName:'测试维修笔记本', modelCode:'82ZZ000AAA', machineType:'82ZZ',
     productId:'fixture-catalog', lookupKeys:['82ZZ000AAA','82ZZ'], productUrl:null,
   });
+  assert.equal(configuration.cpu,'Synthetic Ryzen 5 CPU');
+  assert.equal(configuration.gpu,'Synthetic discrete GPU');
+  assert.equal(configuration.memory,'16GB(8GB*2)，DDR4 3200MHz');
+  assert.equal(configuration.storage,'M.2 2280 NVME 512GB固态硬盘');
+  assert.equal(configuration.sourceUrl,'https://newsupport.lenovo.com.cn/deviceDeploy.html');
+  assert.ok(Number.isFinite(Date.parse(configuration.checkedAt)));
+  assert.equal(configuration.memorySlotsTotal,2);
+  assert.equal(configuration.ssdSlotsTotal,undefined);
   assert.equal(result.warranty.status,'expired');
   assert.equal(result.warranty.startDate,'2020-12-16');
   assert.equal(result.warranty.endDate,'2023-01-14');
@@ -101,6 +127,65 @@ test('Lenovo retains identified model when only warranty API requires authorizat
   assert.equal(result.warranty.endDate,null);
   assert.deepEqual(result.warranty.coverages,[]);
   assert.equal(result.warranty.reasonCode,'oem_access_required');
+  assert.equal(result.device.configuration.cpu,'Synthetic Ryzen 5 CPU');
+});
+
+test('Lenovo factory configuration failure does not discard the verified identity or warranty', async ()=>{
+  const result = await resolverWith({configurationStatus:401})({serialNumber:syntheticSerial});
+  assert.equal(result.device.modelCode,'82ZZ000AAA');
+  assert.equal(result.warranty.status,'expired');
+  assert.deepEqual(result.device.configuration,{
+    cpu:null,gpu:null,memory:null,storage:null,memorySlotsTotal:null,
+    sourceUrl:'https://newsupport.lenovo.com.cn/deviceDeploy.html',
+    checkedAt:result.warranty.checkedAt,reasonCode:'oem_access_required',
+  });
+});
+
+test('Lenovo rejects configuration for another MTM while preserving independently verified results', async ()=>{
+  const configuration = configurationFixture();
+  configuration[0].data[0].material_code = '82ZZOTHERX';
+  const result = await resolverWith({configuration})({serialNumber:syntheticSerial});
+  assert.equal(result.device.modelCode,'82ZZ000AAA');
+  assert.equal(result.device.configuration.reasonCode,'oem_configuration_mismatch');
+  for (const key of ['cpu','gpu','memory','storage']) assert.equal(result.device.configuration[key],null);
+  assert.equal(result.warranty.endDate,'2023-01-14');
+});
+
+test('Lenovo missing factory fields stay null and integrated GPU is used only without discrete GPU data', async ()=>{
+  const configuration = configurationFixture();
+  configuration[3].data[0].material_notes = '无';
+  configuration[1].data = configuration[1].data.filter(row=>!row.material_name.includes('标配内存'));
+  configuration[1].data.find(row=>row.material_name === '111.硬盘').material_notes = 'N/A';
+  const result = await resolverWith({configuration})({serialNumber:syntheticSerial});
+  assert.equal(result.device.configuration.gpu,'Synthetic integrated GPU');
+  assert.equal(result.device.configuration.memory,null);
+  assert.equal(result.device.configuration.storage,null);
+  assert.equal(result.device.configuration.cpu,'Synthetic Ryzen 5 CPU');
+});
+
+test('Lenovo memory slot count comes only from the explicit OEM 141 field, never capacity or installed module count', async ()=>{
+  const configuration = configurationFixture();
+  configuration[1].data = configuration[1].data.filter(row=>row.material_name !== '141.内存接口数量');
+  const capacityOnly = await resolverWith({configuration})({serialNumber:syntheticSerial});
+  assert.equal(capacityOnly.device.configuration.memory,'16GB(8GB*2)，DDR4 3200MHz');
+  assert.equal(capacityOnly.device.configuration.memorySlotsTotal,null);
+  assert.equal(capacityOnly.device.configuration.ssdSlotsTotal,undefined);
+  configuration[1].data.push({material_code:'82ZZ000AAA',material_name:'141.内存接口数量',material_notes:'内存插槽数量：2',material_number:'1'});
+  const explicit = await resolverWith({configuration})({serialNumber:syntheticSerial});
+  assert.equal(explicit.device.configuration.memorySlotsTotal,2);
+});
+
+test('Lenovo explicit memory slot counts keep zero and reject invalid or mismatched values', async ()=>{
+  for (const [value,expected] of [['0',0],['内存插槽数量：16',16],['内存插槽数量：17',null],['16GB',null],['8GB*2',null],['-1',null]]) {
+    const configuration = configurationFixture();
+    configuration[1].data.find(row=>row.material_name === '141.内存接口数量').material_notes = value;
+    assert.equal((await resolverWith({configuration})({serialNumber:syntheticSerial})).device.configuration.memorySlotsTotal,expected);
+  }
+  const configuration = configurationFixture();
+  configuration[1].data.find(row=>row.material_name === '141.内存接口数量').material_code = '82ZZOTHERX';
+  const mismatched = await resolverWith({configuration})({serialNumber:syntheticSerial});
+  assert.equal(mismatched.device.configuration.memorySlotsTotal,null);
+  assert.equal(mismatched.device.configuration.reasonCode,'oem_configuration_mismatch');
 });
 
 test('Lenovo does not turn a warranty response into an identity when model API is unauthorized', async ()=>{
@@ -139,7 +224,7 @@ test('Lenovo caller cancellation stops before requests and during concurrent req
     });
   }});
   assert.deepEqual(await slow({serialNumber:syntheticSerial,signal:during.signal}),{status:'unavailable',reasonCode:'lookup_aborted'});
-  assert.equal(calls,2);
+  assert.equal(calls,3);
 });
 
 test('Lenovo unknown device and non-JSON verification response fail without invented dates', async ()=>{

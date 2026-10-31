@@ -3,6 +3,7 @@
 // No serials, response bodies, cookies, credentials, or request URLs are logged.
 const ORIGIN = 'https://newsupport.lenovo.com.cn';
 const WARRANTY_PAGE = `${ORIGIN}/guardeploySearch.html`;
+const CONFIGURATION_PAGE = `${ORIGIN}/deviceDeploy.html`;
 
 function text(value, limit = 500) {
   return typeof value === 'string' && value.trim() ? value.trim().slice(0, limit) : null;
@@ -26,6 +27,43 @@ function hardwareExtension(item) {
   // parts coverage permits treating an "other" entry as a hardware extension.
   return /延保/.test(text(item.ServiceProductSmallClass) || '') &&
     Boolean(isoDate(item.PartStartDate) && isoDate(item.PartEndDate));
+}
+
+function normalizeConfiguration(data, mtm, serial, checkedAt) {
+  const result = {cpu:null, gpu:null, memory:null, storage:null, memorySlotsTotal:null, sourceUrl:CONFIGURATION_PAGE, checkedAt};
+  if (!Array.isArray(data)) return result;
+  if (!mtm) return {...result, reasonCode:'oem_configuration_identity_missing'};
+  const selected = [];
+  const labels = new Set(['CPU型号', '独立显卡', '集成显卡', '标配内存', '硬盘', '固态硬盘', '机械硬盘']);
+  for (const group of data) {
+    for (const row of Array.isArray(group?.data) ? group.data : []) {
+      const label = text(row?.material_name, 100)?.replace(/^\d+[.．]\s*/, '');
+      const explicitMemorySlots = /^141[.．]\s*内存接口数量$/.test(text(row?.material_name, 100) || '');
+      if (labels.has(label) || explicitMemorySlots) selected.push({row,label});
+    }
+  }
+  // The public page returns the MTM on every configuration row. Do not merge
+  // another SKU's factory values into this serial's independently verified model.
+  if (selected.some(({row}) => text(row.material_code, 100)?.toUpperCase() !== mtm.toUpperCase())) {
+    return {...result, reasonCode:'oem_configuration_mismatch'};
+  }
+  function values(names) {
+    return [...new Set(selected.filter(({label}) => names.includes(label)).map(({row}) => text(row.material_notes, 500))
+      .filter(value => value && !/^(?:N\/?A|无|暂无|未知|--?|未提供)$/i.test(value) && !value.toUpperCase().includes(serial)))];
+  }
+  result.cpu = values(['CPU型号']).join('；') || null;
+  result.gpu = values(['独立显卡']).join('；') || values(['集成显卡']).join('；') || null;
+  // These are installed factory capacities, not maximum capacities or slot counts.
+  result.memory = values(['标配内存']).join('；') || null;
+  result.storage = values(['硬盘', '固态硬盘', '机械硬盘']).join('；') || null;
+  const slotValues = values(['内存接口数量']);
+  const counts = slotValues.map(value => {
+    const match = /^(?:内存插槽数量\s*[:：]\s*)?(\d{1,2})(?:\s*个)?$/.exec(value);
+    const count = match ? Number(match[1]) : null;
+    return Number.isInteger(count) && count >= 0 && count <= 16 ? count : null;
+  });
+  if (counts.length && counts.every(count => count !== null && count === counts[0])) result.memorySlotsTotal = counts[0];
+  return result;
 }
 
 function normalizeWarranty(data, checkedAt) {
@@ -97,9 +135,10 @@ export function createLenovoResolver({fetchImpl = globalThis.fetch, timeoutMs = 
         return {error:signal?.aborted ? 'lookup_aborted' : deadline.aborted ? 'oem_timeout' : 'oem_unavailable'};
       }
     }
-    const [machineResult,warrantyResult] = await Promise.all([
+    const [machineResult,warrantyResult,configurationResult] = await Promise.all([
       request('/api/machine/getmachineinfo', {sn:serial}),
       request(`/api/drive/${encodeURIComponent(serial)}/drivewarrantyinfo`),
+      request('/api/SupportMachine/ConfigListInfo', {sn:serial}),
     ]);
     if (signal?.aborted) return {status:'unavailable', reasonCode:'lookup_aborted'};
     if (machineResult.error) return {
@@ -118,6 +157,8 @@ export function createLenovoResolver({fetchImpl = globalThis.fetch, timeoutMs = 
     const checkedAt = new Date().toISOString();
     const warranty = normalizeWarranty(warrantyResult.data, checkedAt);
     if (warrantyResult.error) warranty.reasonCode = warrantyResult.error;
+    const configuration = normalizeConfiguration(configurationResult.data, mtm, serial, checkedAt);
+    if (configurationResult.error) configuration.reasonCode = configurationResult.error;
     return {
       device: {
         displayName,
@@ -125,6 +166,7 @@ export function createLenovoResolver({fetchImpl = globalThis.fetch, timeoutMs = 
         machineType,
         productId: text(machine.CataLogID, 100),
         lookupKeys: [...new Set([mtm,machineType].filter(Boolean))],
+        configuration,
         // No canonical model URL is returned by this endpoint. The official
         // warranty form is available as warranty.sourceUrl without a serial.
         productUrl: null,

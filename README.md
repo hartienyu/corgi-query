@@ -33,7 +33,7 @@ npm run check:privacy
 - `.serial-key`：启动时生成的 HMAC 密钥，只留在私有数据目录；备份序列号映射时应一并保管。
 - `comments.sqlite` 及其 WAL 文件：按型号保存、发布即显示的文字留言。
 
-型号字段包括：`id`、`brandId`、`displayName`、`modelCode`、`year`、`configurationScope`、`cpuTim`、`gpuTim`、`invertedMotherboard`、`batteryConnector`、`memorySlotsTotal`、`ssdSlotsTotal`、`memoryType`、`ssdType`、`warrantyUrl`、`sources`、`resources`、`images`、`verificationStatus`。
+型号字段包括：`id`、`brandId`、`displayName`、`modelCode`、可选厂商产品编号 `manufacturerSku`、`year`、`configurationScope`、`cpuTim`、`gpuTim`、`invertedMotherboard`、`batteryConnector`、`memorySlotsTotal`、`ssdSlotsTotal`、`memoryType`、`ssdType`、`warrantyUrl`、`sources`、`resources`、`images`、`verificationStatus`。
 
 未知的材料、结构和插槽数使用 `null`，不能填为“无”或 0。插槽字段表示总数，内存板载情况应在配置范围中注明。型号配置和材料来源必须对齐；原厂参考不等于维修后的实际用料。
 
@@ -47,11 +47,13 @@ npm run check:privacy
 
 格式规则只能产生品牌候选，不代表型号或保修已被厂商验证。确认品牌后，服务向对应厂商查询设备身份和保修；成功时直接显示匹配结果。查询失败时保留序列号并显示具体状态，同时提供同品牌型号资料列表和可选关键词筛选。浏览列表不等于识别当前设备；这类结果明确标为“未核对当前设备”，不显示先前设备的保修，用户可返回列表。未输入序列号时不显示资料列表。
 
-内置 `providers/lenovo.mjs` 接入联想大陆支持网站公开使用的型号与保修查询路径。两项查询并行，校验返回的设备身份；失败、验证页和限流不伪装成匹配。这些网站路径不是厂商承诺稳定的第三方 API，发生变动时需要维护。其他品牌未取得可用渠道时返回 `not_configured`。
+内置 `providers/lenovo.mjs` 接入联想大陆支持网站公开使用的型号、保修和出厂配置查询路径。三项查询并行，配置行必须与已验证的完整机器型号一致。只展示已安装的 CPU、GPU、内存、存储，以及明确返回的内存接口总数；容量或硬盘接口数不能推算 SSD 槽数。出厂配置不代表用户升级后的现状。
+
+`providers/hp.mjs` 使用惠普官网的匿名序列号身份查询，校验返回序列号，按准确产品编号匹配资料。型号查询成功不代表保修日期也已取得：惠普保修日期请求需要官网验证时，保留已识别型号，显示“保修：需官网验证”，不编造日期。其他品牌未取得可用渠道时返回 `not_configured`。这些公开网站路径不是厂商承诺稳定的第三方 API，发生变动时需要维护；失败、验证页和限流不伪装成匹配。
 
 可使用私有环境变量 `RESOLVER_MODULE` 指向自建接入模块，导出异步 `identify({serialNumber, brandId, signal})`，返回 `{device, warranty}` 或明确的失败状态。`device` 包含 `displayName`、`modelCode`、可选 `machineType`、不含序列号的 `productUrl`；也可返回严格核实后的 `modelId`。`warranty` 包含硬件保修状态和起止日期，以及分别标记 `base`、`extension`、`service` 的服务条目。软件咨询有效期不得充当硬件保修截止日期。
 
-维修资料只按完整型号代码或唯一、明确覆盖全系列的 `machineTypes` 映射。不得给限定 GPU 的资料随意增加整族机器类型。厂商已识别、而资料库未收录的型号仍显示设备身份与保修，未知维修字段留空；其通用型号元数据只保留在进程内，确定性型号 ID 使再次查询仍能关联已有文字补充。不保存序列号和保修原始响应，不使用示例序列号硬编码识别。
+维修资料只按完整型号代码、准确厂商产品编号或唯一、明确覆盖全系列的 `machineTypes` 映射。不得给限定 GPU 的资料随意增加整族机器类型。厂商已识别、而资料库未收录的型号仍显示设备身份与保修，未知维修字段留空；其通用型号元数据只保留在进程内，确定性型号 ID 使再次查询仍能关联已有文字补充。不保存序列号和保修原始响应，不使用示例序列号硬编码识别。
 
 保修明细区分标准保修、延保和其他服务，显示厂商返回的部件、人工与上门服务差异，官方查询入口在新标签页打开。仓库不包含厂商凭据、真实映射、用户序列号、资料库或部署域名。
 
@@ -59,7 +61,7 @@ npm run check:privacy
 
 留言按型号隔离，默认显示最近两条；纯文字、无需审核，不支持图片。本版本不包含更多留言独立页面。服务端限制长度、提交频率与跨来源写入，前端使用纯文本呈现内容。留言数据库保存在私有目录，重启不会丢失。
 
-序列号仅用于本次请求，不写入留言数据库、浏览器存储、访问 URL 或请求日志。接口响应不回显序列号。按需登记识别时使用私有 HMAC 指纹。
+序列号用于本次厂商查询，不写入留言数据库、浏览器存储、本站访问 URL 或应用请求日志。接口响应不回显序列号。点击官网保修或官网配置时，浏览器在官方域名的链接中携带当前序列号，直接打开对应设备；该链接仅在客户端生成。按需登记识别时使用私有 HMAC 指纹。
 
 ## 在 Linux 服务器部署
 

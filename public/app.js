@@ -7,6 +7,7 @@
     picker: $('model-picker'), modelSearch: $('model-search'), pickerMessage: $('picker-message'), modelOptions: $('model-options'), catalogBack: $('catalog-back'),
     lookupHelp: $('lookup-help'), warrantySummary: $('warranty-summary'), warrantyDetails: $('warranty-details'), warrantyCoverages: $('warranty-coverages'),
     result: $('result-view'), modelTitle: $('model-title'), modelSubtitle: $('model-subtitle'), matchLabel: $('match-label'), warranty: $('warranty-link'),
+    configuration: $('device-configuration'), configurationLink: $('configuration-link'), slotNote: $('slot-note'),
     cpu: $('cpu-tim'), gpu: $('gpu-tim'), inverted: $('inverted-motherboard'), battery: $('battery-connector'), memory: $('memory-slots'), ssd: $('ssd-slots'),
     connectorGroup: $('connector-group'), connectorHelp: $('connector-help'), connectorPopover: $('connector-popover'), connectorMedia: $('connector-media'), connectorCaption: $('connector-caption'),
     tabs: $('diagram-tabs'), diagramContent: $('diagram-content'), figure: $('diagram-figure'), image: $('diagram-image'), caption: $('diagram-caption'), diagramEmpty: $('diagram-empty'), diagramEmptyText: $('diagram-empty-text'),
@@ -43,6 +44,24 @@
     const href = safeUrl(url);
     node.hidden = !href;
     if (href) node.href = href; else node.removeAttribute('href');
+  }
+  function officialUrl(brandId, fallback, kind = 'warranty') {
+    const serial = normalizedSerial();
+    if (brandId === 'lenovo' && /^[A-Z0-9]{6,20}$/.test(serial)) {
+      const page = kind === 'configuration' ? 'deviceDeploy' : 'deviceGuarantee';
+      const url = new URL(`https://newsupport.lenovo.com.cn/${page}.html`);
+      url.searchParams.set('fromsource', page); url.searchParams.set('selname', serial);
+      return url.href;
+    }
+    const hp = state.device?.officialWarranty;
+    if (kind === 'warranty' && brandId === 'hp' && hp && /^[A-Z0-9]{10,15}$/.test(serial) &&
+        /^\d{3,20}$/.test(hp.seriesId) && /^\d{3,20}$/.test(hp.modelId) &&
+        /^[a-z0-9][a-z0-9.-]{0,199}$/.test(hp.slug) && !hp.slug.includes('..') && /^[A-Z0-9]{6,16}$/.test(hp.sku)) {
+      const url = new URL(`https://support.hp.com/cn-zh/warrantyresult/${hp.slug}/${hp.seriesId}/model/${hp.modelId}`);
+      url.searchParams.set('sku', hp.sku); url.searchParams.set('serialnumber', serial);
+      return url.href;
+    }
+    return fallback;
   }
   function showMessage(text, isError = false) {
     ui.message.textContent = text || '';
@@ -139,7 +158,7 @@
       }
       if (['not_found', 'not_configured', 'provider_unavailable', 'needs_model'].includes(data.status)) {
         showMessage(data.message || '厂商查询暂时不可用，请稍后重试。', true);
-        setLink(ui.lookupHelp, data.warrantyUrl || brandFor(brandId)?.warrantyUrl);
+        setLink(ui.lookupHelp, officialUrl(brandId, data.warrantyUrl || brandFor(brandId)?.warrantyUrl));
         if (brandFor(brandId)) { state.brandId = brandId; setBusy(false); await openModelPicker(version, true); }
         return;
       }
@@ -149,7 +168,7 @@
         showMessage(errorMessage(error), true);
         const brandId = ui.brand.value || candidateBrand();
         if (brandFor(brandId)) {
-          state.brandId = brandId; setLink(ui.lookupHelp, brandFor(brandId)?.warrantyUrl);
+          state.brandId = brandId; setLink(ui.lookupHelp, officialUrl(brandId, brandFor(brandId)?.warrantyUrl));
           setBusy(false); await openModelPicker(version, true);
         }
       }
@@ -214,7 +233,7 @@
     clearTimeout(searchTimer);
     for (const key of Object.keys(controllers)) { controllers[key]?.abort(); controllers[key] = null; }
     setBusy(false); showMessage('');
-    setLink(ui.lookupHelp, brandFor(state.brandId)?.warrantyUrl);
+    setLink(ui.lookupHelp, officialUrl(state.brandId, brandFor(state.brandId)?.warrantyUrl));
     openModelPicker(version);
   }
   async function selectModel(id, mode, version) {
@@ -265,20 +284,28 @@
   function modelImages() { return Array.isArray(state.model?.images) ? state.model.images.filter(item => item && safeUrl(item.url)) : []; }
   function renderModel(model) {
     ui.modelTitle.textContent = state.device?.displayName || model.displayName || model.modelCode || '设备资料';
-    ui.modelSubtitle.textContent = [state.device?.modelCode || model.modelCode, model.year].filter(Boolean).join(' · ');
+    const modelCode = state.device?.modelCode === state.device?.displayName ? state.device?.manufacturerSku : state.device?.modelCode;
+    ui.modelSubtitle.textContent = [modelCode || model.modelCode, model.year].filter(Boolean).join(' · ');
     ui.matchLabel.textContent = state.matchMode === 'catalog' ? '浏览型号资料 · 未核对当前设备' : state.device?.displayName && state.device.displayName !== model.displayName ? `序列号匹配 · 资料型号：${model.displayName}` : '序列号匹配';
-    setLink(ui.warranty, state.warranty?.sourceUrl || model.warrantyUrl || brandFor(model.brandId)?.warrantyUrl);
+    setLink(ui.warranty, officialUrl(model.brandId, state.warranty?.sourceUrl || model.warrantyUrl || brandFor(model.brandId)?.warrantyUrl));
+    const configuration = state.matchMode === 'catalog' ? null : state.device?.configuration;
+    const configurationText = [configuration?.cpu, configuration?.gpu, configuration?.memory, configuration?.storage].filter(Boolean).join(' · ');
+    ui.configuration.textContent = configurationText ? `出厂配置：${configurationText}` : '';
+    ui.configuration.hidden = !configurationText;
+    setLink(ui.configurationLink, state.matchMode !== 'catalog' && model.brandId === 'lenovo' ? officialUrl(model.brandId, null, 'configuration') : null);
     renderWarranty();
     ui.cpu.textContent = shortMaterial(model.cpuTim); ui.gpu.textContent = shortMaterial(model.gpuTim);
     ui.inverted.textContent = model.invertedMotherboard === true ? '是' : model.invertedMotherboard === false ? '否' : '待确认';
     ui.battery.textContent = connectorLabel(model.batteryConnector);
-    ui.memory.textContent = slotValue(model.memorySlotsTotal, model.memoryType); ui.ssd.textContent = slotValue(model.ssdSlotsTotal, model.ssdType);
+    ui.memory.textContent = slotValue(configuration?.memorySlotsTotal ?? model.memorySlotsTotal, model.memoryType); ui.ssd.textContent = slotValue(model.ssdSlotsTotal, model.ssdType);
+    const storageConditions = typeof model.ssdType === 'string' ? model.ssdType.split(/[；;]/).filter(part => /互斥|二选一/.test(part)).join('；') : '';
+    ui.slotNote.textContent = storageConditions ? `存储布局：${storageConditions}` : ''; ui.slotNote.hidden = !storageConditions;
     renderConnector(); renderDiagram(); renderResources(model);
   }
   function renderWarranty() {
     const warranty = state.matchMode === 'catalog' ? null : state.warranty;
     const labels = { active: '保修中', expired: '已过保', unknown: '状态待确认' };
-    ui.warrantySummary.textContent = state.matchMode === 'catalog' ? '保修：待官网核验' : warranty ? `${labels[warranty.status] || labels.unknown}${warranty.endDate ? ' · ' + warranty.endDate + ' 到期' : ''}` : '保修：暂未查到';
+    ui.warrantySummary.textContent = state.matchMode === 'catalog' ? '保修：待官网核验' : warranty?.reasonCode === 'verification_required' ? '保修：需官网验证' : warranty ? `${labels[warranty.status] || labels.unknown}${warranty.endDate ? ' · ' + warranty.endDate + ' 到期' : ''}` : '保修：暂未查到';
     ui.warrantyCoverages.replaceChildren(); ui.warrantyDetails.open = false;
     const coverages = Array.isArray(warranty?.coverages) ? warranty.coverages : [];
     ui.warrantyDetails.hidden = !coverages.length;
