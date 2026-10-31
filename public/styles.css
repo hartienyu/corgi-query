@@ -106,11 +106,20 @@ h3{font-size:17px;line-height:1.4}
 .spec-details p{margin-top:8px;line-height:1.65;overflow-wrap:anywhere}
 .sources .source-scope{margin-top:3px;line-height:1.6}
 .comments-panel{border-top:1px solid var(--line);padding-top:18px;margin-top:20px}
-.comments-panel h3 span{font-weight:400;font-size:14px;color:var(--muted)}
+.material-reference{display:block;margin-top:2px;font-size:11px;font-weight:400;line-height:1.3;color:var(--muted)}
 .comments-list{margin-top:12px}
 .comment+.comment{margin-top:12px}
 .comment-text{font-size:13px;line-height:1.6;overflow-wrap:anywhere;white-space:pre-wrap}
 .comment-meta{font-size:11px;color:#8596a0;margin-top:3px}
+.comment-footer{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.comment-actions,.comment-edit-actions{display:flex;gap:10px;flex-shrink:0}
+.comment-action{padding:2px 0;border:0;background:transparent;color:var(--teal);font-size:12px;line-height:1.6}
+.comment-action:hover{text-decoration:underline}
+.comment-action:disabled{opacity:.5;cursor:wait}
+.comment-nickname,.comment-edit-nickname{width:140px;max-width:45%;height:34px;padding:5px 9px;font-size:13px}
+.comment-feedback{flex:1;min-width:0}
+.comment-edit-text{display:block;width:100%;min-height:82px;max-height:240px;resize:vertical;padding:8px 10px;margin-top:7px;font-size:13px;line-height:1.6}
+.comment-edit-actions{justify-content:flex-end;margin-top:6px}
 #comment-form{margin-top:15px}
 #comment-text{display:block;resize:vertical;width:100%;min-height:76px;max-height:240px;padding:10px 12px;font-size:13px;line-height:1.6}
 .comment-submit-row{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-top:9px}
@@ -121,3 +130,4 @@ h3{font-size:17px;line-height:1.4}
 @media(max-width:900px){.app{margin:15px;padding:24px}.search-bar{grid-template-columns:minmax(150px,1fr) 165px 96px}.spec-group{padding:0 12px}.spec-group dd{font-size:15px}.result-columns{gap:19px}.reference-column{padding-left:18px}.warranty{max-width:240px}.specifications{grid-template-columns:1fr .8fr 1.2fr 1fr 1fr}}
 @media(max-width:700px){body{background-attachment:scroll}.app,.app.is-home{border:0;border-radius:0;box-shadow:none;margin:0;max-width:none;background:transparent;padding:22px 18px 30px}.app.is-home{padding-top:clamp(100px,22vh,180px)}.brand{font-size:21px;gap:8px}.corgi-logo{width:35px;height:35px}.is-home .brand{font-size:29px;margin-bottom:26px}.is-home .corgi-logo{width:49px;height:49px}.search-bar{grid-template-columns:minmax(0,1fr) 108px;gap:10px;margin-top:18px}.search-bar .serial-input{grid-column:1/-1}.search-bar select{width:100%;height:44px;font-size:15px}.query-button{min-height:44px;font-size:15px}.search-bar input{height:47px}.result-view{margin-top:16px}.device-heading{flex-direction:column;gap:10px;padding:15px 0}.device-name h2{font-size:18px}.warranty{justify-content:flex-start;max-width:none;font-size:12px;gap:12px;padding:0}.specifications{grid-template-columns:1fr 1fr;padding:0;border-bottom:0}.spec-group{padding:12px 10px 12px 0;border-left:0;border-bottom:1px solid var(--line)}.spec-group:nth-child(odd){padding-left:13px;border-left:1px solid var(--line)}.spec-group:last-child{padding-right:0}.spec-group.thermal-group{grid-column:1/-1;border-left:0;padding:11px 0;flex-direction:row;justify-content:flex-start;gap:24px}.thermal-line dt{min-width:auto}.spec-group dd{font-size:16px}.spec-group dt{font-size:12px}.spec-group:nth-child(2){border-left:0}.connector-popover{left:auto;right:0;width:min(285px,calc(100vw - 36px))}.result-columns{grid-template-columns:1fr;margin-top:22px;gap:24px}.reference-column{padding-left:0;border-left:0}.diagram-tabs{gap:0}.diagram-tabs button{font-size:12px;min-height:42px}.diagram-content{margin-top:12px}.empty-diagram{min-height:210px}.diagram-content img{max-height:380px}.comments-panel{padding-top:19px;margin-top:22px}.resource-link{margin-top:13px}.comments-list{margin-top:13px}.comment-text{font-size:14px}.comment-meta{font-size:12px}#comment-text{font-size:16px;min-height:90px}.comment-submit-row{flex-wrap:wrap}.comment-submit-row .primary-button{font-size:15px;min-height:42px;padding:7px 25px}.picker-heading h2{font-size:16px}.model-search{font-size:16px}.model-option{gap:12px}.model-option-title{font-size:14px}.model-option-meta{font-size:12px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;scroll-behavior:auto!important}}
+@media(max-width:700px){.comment-nickname,.comment-edit-nickname,.comment-edit-text{font-size:16px}}

@@ -6,6 +6,7 @@ import { createReadStream } from 'node:fs';
 import { createHmac, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { identify as identifyManufacturer } from './providers/index.mjs';
+import { enrich as enrichRepairModel, ENRICHMENT_VERSION } from './enrichment/index.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const defaults = [
@@ -48,7 +49,8 @@ function publicModel(value, brands) {
   const slots = v => Number.isInteger(v) && v >= 0 && v <= 16 ? v : null;
   const links = list => Array.isArray(list) ? list.slice(0, 20).flatMap(item => {
     const url = safeUrl(item?.url);
-    return url ? [{ title: cleanText(item.title, 160) || '资料链接', url, kind: cleanText(item.kind, 40), timestamp: cleanText(item.timestamp, 40), reviewedAt: cleanText(item.reviewedAt, 40), scope: cleanText(item.scope, 500) }] : [];
+    return url ? [{ title: cleanText(item.title, 160) || '资料链接', url, kind: cleanText(item.kind, 40), timestamp: cleanText(item.timestamp, 40), reviewedAt: cleanText(item.reviewedAt, 40), scope: cleanText(item.scope, 500),
+      ...(['factory','official_repair_reference'].includes(item.evidenceLevel) ? {evidenceLevel:item.evidenceLevel} : {}) }] : [];
   }) : [];
   const images = Array.isArray(value.images) ? value.images.slice(0, 12).flatMap(item => {
     const url = safeUrl(item?.url);
@@ -99,6 +101,42 @@ function providerUrl(value, serial) {
 
 function oemModelId(brandId, value) {
   return `oem-${brandId}-${createHash('sha256').update(value.toUpperCase()).digest('hex').slice(0, 24)}`;
+}
+
+function enrichmentKey(identity) {
+  return createHash('sha256').update(JSON.stringify([identity.brandId,identity.modelCode,
+    identity.manufacturerSku,identity.machineType].map(value => value?.toUpperCase() || ''))).digest('hex');
+}
+
+function hasMaterial(value) { return typeof value === 'string' && Boolean(value.trim()); }
+
+function mergeRepairFields(model, fields, sources) {
+  const added = Object.fromEntries(['cpuTim','gpuTim'].filter(key => !hasMaterial(model[key]) && hasMaterial(fields[key])).map(key => [key,fields[key]]));
+  if (!Object.keys(added).length) return model;
+  const seen = new Set();
+  const combined = [...model.sources,...sources].filter(source => {
+    const key = JSON.stringify([source.url,source.scope,source.evidenceLevel]);
+    if (seen.has(key)) return false;
+    seen.add(key); return true;
+  }).slice(0,40);
+  return {...model,...added,sources:combined};
+}
+
+function safeEnrichment(value, serial) {
+  const sources = Array.isArray(value?.sources) ? value.sources.slice(0,20).flatMap(source => {
+    const url = providerUrl(source?.url,serial);
+    const scope = providerText(source?.scope,serial,1000);
+    if (!url || !scope || !['factory','official_repair_reference'].includes(source?.evidenceLevel)) return [];
+    return [{title:providerText(source.title,serial,160) || '维修资料来源',url,scope,evidenceLevel:source.evidenceLevel}];
+  }) : [];
+  const fields = {};
+  if (sources.length) for (const key of ['cpuTim','gpuTim']) {
+    const text = providerText(value?.fields?.[key],serial,180);
+    // A repair recommendation must stay visibly distinct from factory TIM.
+    if (hasMaterial(text) && (sources.some(source => source.evidenceLevel === 'factory') || /维修参考|维修用料/.test(text))) fields[key] = text;
+  }
+  const status = Object.keys(fields).length ? 'enriched' : ['not_found','unsupported','unavailable'].includes(value?.status) ? value.status : 'not_found';
+  return {status,fields,sources:Object.keys(fields).length ? sources : []};
 }
 
 function exactCatalogMatch(identity, models) {
@@ -171,6 +209,21 @@ async function readJson(req, max = 8192) {
   catch { throw new PublicError(400, '请求内容无效'); }
 }
 
+function commentInput(body, previousNickname = '访客') {
+  if (Object.keys(body).some(key => !['text','nickname'].includes(key))) throw new PublicError(400, '维修补充只支持文字');
+  const text = typeof body.text === 'string' ? body.text.trim().replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '') : '';
+  if (!text || [...text].length > 1000) throw new PublicError(400, '请输入 1–1000 字的维修补充');
+  if (body.nickname !== undefined && typeof body.nickname !== 'string') throw new PublicError(400, '请输入文字昵称');
+  const nickname = body.nickname === undefined ? previousNickname : body.nickname.replace(/[\u0000-\u001F\u007F]/g, '').trim() || '访客';
+  if ([...nickname].length > 30) throw new PublicError(400, '昵称最多 30 字');
+  return {text,nickname};
+}
+
+function publicComment(row) {
+  return {id:row.id,text:row.text,nickname:row.nickname,createdAt:row.createdAt,
+    updatedAt:row.updatedAt || null,deletedAt:row.deletedAt || null};
+}
+
 export async function createApp(options = {}) {
   const dataDir = path.resolve(options.dataDir || process.env.DATA_DIR || path.join(root, '..', 'corgi-query-private'));
   const publicDir = path.resolve(options.publicDir || path.join(root, 'public'));
@@ -200,14 +253,63 @@ export async function createApp(options = {}) {
     CREATE INDEX IF NOT EXISTS oem_identities_brand ON oem_identities(brand_id);
     CREATE TABLE IF NOT EXISTS model_aliases (
       alias_id TEXT NOT NULL, identity_key TEXT NOT NULL, PRIMARY KEY(alias_id, identity_key));
-    CREATE INDEX IF NOT EXISTS model_aliases_identity ON model_aliases(identity_key);`);
+    CREATE INDEX IF NOT EXISTS model_aliases_identity ON model_aliases(identity_key);
+    CREATE TABLE IF NOT EXISTS model_enrichments (
+      cache_key TEXT PRIMARY KEY, brand_id TEXT NOT NULL, model_code TEXT NOT NULL,
+      manufacturer_sku TEXT, machine_type TEXT, canonical_id TEXT NOT NULL,
+      status TEXT NOT NULL, fields_json TEXT NOT NULL, sources_json TEXT NOT NULL,
+      provider_version TEXT NOT NULL, last_checked TEXT NOT NULL, retry_after TEXT);
+    CREATE INDEX IF NOT EXISTS model_enrichments_canonical ON model_enrichments(canonical_id);
+    CREATE TABLE IF NOT EXISTS comment_revisions (
+      id TEXT PRIMARY KEY, comment_id TEXT NOT NULL, model_id TEXT NOT NULL,
+      text TEXT NOT NULL, nickname TEXT NOT NULL, created_at TEXT NOT NULL,
+      updated_at TEXT, deleted_at TEXT, recorded_at TEXT NOT NULL,
+      action TEXT NOT NULL CHECK(action IN ('edit','delete','restore')));
+    CREATE INDEX IF NOT EXISTS comment_revisions_comment ON comment_revisions(comment_id,recorded_at);`);
+  const commentColumns = new Set(db.prepare('PRAGMA table_info(comments)').all().map(column => column.name));
+  for (const column of ['updated_at','deleted_at']) if (!commentColumns.has(column)) db.exec(`ALTER TABLE comments ADD COLUMN ${column} TEXT`);
   await chmod(dbPath, 0o600).catch(() => {});
-  const queryComments = db.prepare(`SELECT id, text, nickname, created_at AS createdAt FROM comments
-    WHERE model_id = ? OR model_id IN (
+  const commentModelPredicate = `(model_id = ? OR model_id IN (
       SELECT aliases.alias_id FROM model_aliases aliases JOIN oem_identities identities ON identities.identity_key = aliases.identity_key
-      GROUP BY aliases.alias_id HAVING COUNT(DISTINCT identities.canonical_id) = 1 AND MIN(identities.canonical_id) = ?)
+      GROUP BY aliases.alias_id HAVING COUNT(DISTINCT identities.canonical_id) = 1 AND MIN(identities.canonical_id) = ?))`;
+  const queryComments = db.prepare(`SELECT id, text, nickname, created_at AS createdAt,
+    updated_at AS updatedAt, deleted_at AS deletedAt FROM comments
+    WHERE deleted_at IS NULL AND ${commentModelPredicate}
     ORDER BY created_at DESC, rowid DESC LIMIT 20`);
   const addComment = db.prepare('INSERT INTO comments (id, model_id, text, nickname, created_at) VALUES (?, ?, ?, ?, ?)');
+  const findComment = db.prepare(`SELECT id, model_id AS modelId, text, nickname, created_at AS createdAt,
+    updated_at AS updatedAt, deleted_at AS deletedAt FROM comments WHERE id = ? AND ${commentModelPredicate}`);
+  const saveCommentRevision = db.prepare(`INSERT INTO comment_revisions
+    (id,comment_id,model_id,text,nickname,created_at,updated_at,deleted_at,recorded_at,action) VALUES (?,?,?,?,?,?,?,?,?,?)`);
+  const editComment = db.prepare('UPDATE comments SET text = ?, nickname = ?, updated_at = ? WHERE id = ?');
+  const setCommentDeleted = db.prepare('UPDATE comments SET deleted_at = ?, updated_at = ? WHERE id = ?');
+  function mutateComment(modelId, commentId, action, body) {
+    if (action !== 'edit' && Object.keys(body).length) throw new PublicError(400, '此操作不需要额外字段');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const before = findComment.get(commentId,modelId,modelId);
+      if (!before || action === 'edit' && before.deletedAt) throw new PublicError(404, '留言不存在');
+      const input = action === 'edit' ? commentInput(body,before.nickname) : null;
+      const changed = action === 'edit' ? input.text !== before.text || input.nickname !== before.nickname :
+        action === 'delete' ? !before.deletedAt : Boolean(before.deletedAt);
+      let after = before;
+      if (changed) {
+        const now = new Date().toISOString();
+        saveCommentRevision.run(randomUUID(),before.id,before.modelId,before.text,before.nickname,before.createdAt,
+          before.updatedAt,before.deletedAt,now,action);
+        if (action === 'edit') {
+          editComment.run(input.text,input.nickname,now,before.id);
+          after = {...before,...input,updatedAt:now};
+        } else {
+          const deletedAt = action === 'delete' ? now : null;
+          setCommentDeleted.run(deletedAt,now,before.id);
+          after = {...before,updatedAt:now,deletedAt};
+        }
+      }
+      db.exec('COMMIT');
+      return publicComment(after);
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
   const readDiscovered = db.prepare(`SELECT id, brand_id AS brandId, display_name AS displayName, model_code AS modelCode,
     manufacturer_sku AS manufacturerSku, machine_type AS machineType, product_url AS productUrl FROM discovered_models ORDER BY created_at, id`);
   const readIdentities = db.prepare(`SELECT identity_key AS identityKey, brand_id AS brandId, display_name AS displayName,
@@ -226,6 +328,19 @@ export async function createApp(options = {}) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(identity_key) DO UPDATE SET
     canonical_id = excluded.canonical_id, updated_at = excluded.updated_at`);
   const saveAlias = db.prepare('INSERT OR IGNORE INTO model_aliases(alias_id, identity_key) VALUES (?, ?)');
+  const readEnrichment = db.prepare(`SELECT cache_key AS cacheKey,brand_id AS brandId,model_code AS modelCode,
+    manufacturer_sku AS manufacturerSku,machine_type AS machineType,canonical_id AS canonicalId,status,
+    fields_json AS fieldsJson,sources_json AS sourcesJson,provider_version AS providerVersion,
+    last_checked AS lastChecked,retry_after AS retryAfter FROM model_enrichments WHERE cache_key = ?`);
+  const readModelEnrichments = db.prepare(`SELECT brand_id AS brandId,model_code AS modelCode,
+    manufacturer_sku AS manufacturerSku,machine_type AS machineType,fields_json AS fieldsJson,sources_json AS sourcesJson,
+    provider_version AS providerVersion FROM model_enrichments WHERE canonical_id = ? AND status = 'enriched'`);
+  const associateEnrichment = db.prepare('UPDATE model_enrichments SET canonical_id = ? WHERE cache_key = ?');
+  const saveEnrichment = db.prepare(`INSERT INTO model_enrichments
+    (cache_key,brand_id,model_code,manufacturer_sku,machine_type,canonical_id,status,fields_json,sources_json,provider_version,last_checked,retry_after)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET
+    canonical_id=excluded.canonical_id,status=excluded.status,fields_json=excluded.fields_json,sources_json=excluded.sources_json,
+    provider_version=excluded.provider_version,last_checked=excluded.last_checked,retry_after=excluded.retry_after`);
   const configPaths = {
     catalog: options.catalogPath || process.env.CATALOG_PATH || path.join(dataDir, 'catalog.json'),
     providers: options.providersPath || process.env.PROVIDERS_PATH || path.join(dataDir, 'providers.json'),
@@ -236,6 +351,12 @@ export async function createApp(options = {}) {
   let resolver = options.resolver || null;
   if (!resolver && process.env.RESOLVER_MODULE) { const extension = await import(pathToFileURL(path.resolve(process.env.RESOLVER_MODULE)).href); resolver = extension.identify; }
   resolver ||= identifyManufacturer;
+  const enricher = options.enricher || enrichRepairModel;
+  const enrichmentVersion = options.enrichmentVersion || ENRICHMENT_VERSION;
+  const enrichmentTimeoutMs = Math.max(1,Math.min(options.enrichmentTimeoutMs ?? 4500,4500));
+  const enrichmentNegativeTTLms = Math.max(1,options.enrichmentNegativeTTLms ?? 24 * 60 * 60 * 1000);
+  const enrichmentFailureTTLms = Math.max(1,options.enrichmentFailureTTLms ?? 60 * 1000);
+  const enrichmentInflight = new Map();
   const rates = new Map();
   const rateKey = randomBytes(32);
   let cachedConfig = null;
@@ -283,7 +404,7 @@ export async function createApp(options = {}) {
         const model = publicModel({id:discovered.id,brandId:discovered.brandId,displayName:discovered.displayName,
           modelCode:discovered.modelCode,manufacturerSku:discovered.manufacturerSku,
           machineTypes:discovered.machineType ? [discovered.machineType] : [],
-          configurationScope:'厂商序列号查询返回的型号；维修用料与插槽资料尚待补充。',
+          configurationScope:'厂商序列号查询返回的型号；维修字段按各自来源与适用范围展示。',
           sources:discovered.productUrl ? [{title:'厂商产品资料',url:discovered.productUrl}] : [],verificationStatus:'reference'},brands);
         if (model) models.push(model);
       }
@@ -292,9 +413,76 @@ export async function createApp(options = {}) {
     }
     return publicIndex;
   }
-  function resolveModel(id, index) {
-    if (index.catalogModels.some(model => model.id === id)) return index.byId.get(id);
-    return index.byId.get(index.aliases.get(id) || id);
+  function resolveModel(id, index, includeEnrichment = true) {
+    const model = index.catalogModels.some(model => model.id === id) ? index.byId.get(id) : index.byId.get(index.aliases.get(id) || id);
+    if (!model || !includeEnrichment || hasMaterial(model.cpuTim) && hasMaterial(model.gpuTim)) return model;
+    // Only expose identity-specific cached data in a generic model page when
+    // that exact SKU/full code still identifies this one canonical record.
+    const candidates = readModelEnrichments.all(model.id).filter(row => row.providerVersion === enrichmentVersion && row.brandId === model.brandId &&
+      ((row.manufacturerSku && model.manufacturerSku?.toUpperCase() === row.manufacturerSku.toUpperCase()) ||
+       (!row.manufacturerSku && !model.manufacturerSku && model.modelCode?.toUpperCase() === row.modelCode.toUpperCase()) ||
+       model.id === oemModelId(row.brandId,row.manufacturerSku || row.modelCode)));
+    if (candidates.length !== 1) return model;
+    const candidate = candidates[0];
+    const target = exactCatalogMatch(candidate,index.catalogModels)?.id || oemModelId(candidate.brandId,candidate.manufacturerSku || candidate.modelCode);
+    if (target !== model.id) return model;
+    try { return mergeRepairFields(model,JSON.parse(candidate.fieldsJson),JSON.parse(candidate.sourcesJson)); }
+    catch { return model; }
+  }
+  function cachedEnrichment(identity) {
+    const row = readEnrichment.get(enrichmentKey(identity));
+    if (!row || row.providerVersion !== enrichmentVersion) return null;
+    try {
+      const fields = JSON.parse(row.fieldsJson), sources = JSON.parse(row.sourcesJson);
+      return fields && typeof fields === 'object' && !Array.isArray(fields) && Array.isArray(sources) ? {...row,fields,sources} : null;
+    }
+    catch { return null; }
+  }
+  async function enrichModel(model, identity, serial) {
+    if (hasMaterial(model.cpuTim) && hasMaterial(model.gpuTim)) return model;
+    const cacheKey = enrichmentKey(identity);
+    const cached = cachedEnrichment(identity);
+    if (cached && cached.canonicalId !== model.id) associateEnrichment.run(model.id,cacheKey);
+    const merged = cached ? mergeRepairFields(model,cached.fields,cached.sources) : model;
+    if (hasMaterial(merged.cpuTim) && hasMaterial(merged.gpuTim) || cached && (!cached.retryAfter || Date.parse(cached.retryAfter) > Date.now())) return merged;
+    let pending = enrichmentInflight.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        const controller = new AbortController();
+        let timeout;
+        let value;
+        try {
+          value = await Promise.race([
+            Promise.resolve().then(() => enricher({brandId:identity.brandId,device:{modelCode:identity.modelCode,
+              manufacturerSku:identity.manufacturerSku,machineType:identity.machineType},signal:controller.signal})),
+            new Promise(resolve => { timeout = setTimeout(() => { controller.abort(); resolve({status:'unavailable'}); },enrichmentTimeoutMs); })
+          ]);
+        } catch { value = {status:'unavailable'}; }
+        finally { clearTimeout(timeout); }
+        const fresh = safeEnrichment(value,serial);
+        const previous = cachedEnrichment(identity);
+        const fields = {...fresh.fields,...previous?.fields};
+        const sourceKeys = new Set();
+        const sources = [...(previous?.sources || []),...fresh.sources].filter(source => {
+          const key = JSON.stringify([source.url,source.scope,source.evidenceLevel]);
+          if (sourceKeys.has(key)) return false;
+          sourceKeys.add(key); return true;
+        }).slice(0,20);
+        const status = Object.keys(fields).length ? 'enriched' : fresh.status;
+        const checkedAt = new Date().toISOString();
+        const complete = hasMaterial(fields.cpuTim) && hasMaterial(fields.gpuTim);
+        const retryAfter = complete ? null : new Date(Date.now() + (fresh.status === 'unavailable' ? enrichmentFailureTTLms : enrichmentNegativeTTLms)).toISOString();
+        saveEnrichment.run(cacheKey,identity.brandId,identity.modelCode,identity.manufacturerSku,identity.machineType,
+          model.id,status,JSON.stringify(fields),JSON.stringify(sources),enrichmentVersion,checkedAt,retryAfter);
+        return {fields,sources};
+      })();
+      enrichmentInflight.set(cacheKey,pending);
+      pending.finally(() => { if (enrichmentInflight.get(cacheKey) === pending) enrichmentInflight.delete(cacheKey); }).catch(() => {});
+    }
+    try {
+      const result = await pending;
+      return mergeRepairFields(model,result.fields,result.sources);
+    } catch { return merged; }
   }
   function rememberIdentity(identity, canonicalId, productUrl) {
     const discoveredId = oemModelId(identity.brandId, identity.manufacturerSku || identity.modelCode);
@@ -362,12 +550,15 @@ export async function createApp(options = {}) {
           const manufacturerSku = providerText(device?.manufacturerSku, serialNumber, 40);
           let model = resolved?.modelId ? resolveModel(resolved.modelId, index) : null;
           if (model?.brandId !== brandId) model = null;
+          let verifiedIdentity = null;
           if (modelCode && deviceName) {
             const identity = {brandId,displayName:deviceName,modelCode,manufacturerSku,machineType};
             const catalogMatch = exactCatalogMatch(identity,index.catalogModels);
             const target = rememberIdentity(identity,catalogMatch?.id,providerUrl(device.productUrl,serialNumber));
-            model = resolveModel(target,await config());
+            model = resolveModel(target,await config(),false);
+            if (!resolved.status || ['identified','matched'].includes(resolved.status)) verifiedIdentity = identity;
           }
+          if (model && verifiedIdentity) model = await enrichModel(model,verifiedIdentity,serialNumber);
           if (model) return json(res, 200, { status: 'matched', brandId, model,
             device: deviceName && modelCode ? { displayName: deviceName, modelCode, machineType, manufacturerSku,
               officialWarranty: publicOfficialWarranty(device.officialWarranty, serialNumber, brandId, manufacturerSku),
@@ -398,21 +589,23 @@ export async function createApp(options = {}) {
           });
           return json(res, 200, { models: matches });
         }
-        const route = pathname.match(/^\/api\/models\/([a-zA-Z0-9_-]+)(\/comments)?$/);
+        const route = pathname.match(/^\/api\/models\/([a-zA-Z0-9_-]+)(?:\/(comments)(?:\/([a-zA-Z0-9_-]{1,120})\/(edit|delete|restore))?)?$/);
         if (route) {
           const model = resolveModel(route[1],index);
           if (!model) throw new PublicError(404, '型号资料暂未收录');
+          if (route[4]) {
+            if (req.method !== 'POST') throw new PublicError(405, '请使用 POST 提交');
+            limit(req,'comment-mutation',20);
+            const comment = mutateComment(model.id,route[3],route[4],await readJson(req));
+            return json(res,200,route[4] === 'delete' ? {deleted:true,comment} : {comment});
+          }
           if (!route[2] && req.method === 'GET') return json(res, 200, { model });
           if (route[2] && req.method === 'GET') return json(res, 200, { comments: queryComments.all(model.id,model.id) });
           if (route[2] && req.method === 'POST') {
             limit(req, 'comment', 6);
             const body = await readJson(req);
-            if (Object.keys(body).some(key => !['text', 'nickname'].includes(key))) throw new PublicError(400, '维修补充只支持文字');
-            const text = typeof body.text === 'string' ? body.text.trim().replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '') : '';
-            const nickname = typeof body.nickname === 'string' ? body.nickname.trim() : '访客';
-            if (!text || [...text].length > 1000) throw new PublicError(400, '请输入 1–1000 字的维修补充');
-            if ([...nickname].length > 30) throw new PublicError(400, '昵称最多 30 字');
-            const comment = { id: randomUUID(), text, nickname: nickname || '访客', createdAt: new Date().toISOString() };
+            const {text,nickname} = commentInput(body);
+            const comment = {id:randomUUID(),text,nickname,createdAt:new Date().toISOString(),updatedAt:null,deletedAt:null};
             addComment.run(comment.id, model.id, comment.text, comment.nickname, comment.createdAt);
             return json(res, 201, { comment });
           }
@@ -444,7 +637,7 @@ export async function createApp(options = {}) {
   server.requestTimeout = 20_000;
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;
-  return { server, fingerprint, dataDir, close: async () => { if (server.listening) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } db.close(); } };
+  return { server, fingerprint, dataDir, close: async () => { if (server.listening) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } await Promise.allSettled([...enrichmentInflight.values()]); db.close(); } };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

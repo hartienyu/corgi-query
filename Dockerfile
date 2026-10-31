@@ -4,6 +4,7 @@ WORKDIR /app
 COPY --chown=node:node package.json server.mjs ./
 COPY --chown=node:node public ./public
 COPY --chown=node:node providers ./providers
+COPY --chown=node:node enrichment ./enrichment
 RUN mkdir -p /var/lib/corgi-query && chown node:node /var/lib/corgi-query
 USER node
 EXPOSE 3000

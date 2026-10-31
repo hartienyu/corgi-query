@@ -7,15 +7,17 @@
     picker: $('model-picker'), modelSearch: $('model-search'), pickerMessage: $('picker-message'), modelOptions: $('model-options'), catalogBack: $('catalog-back'),
     lookupHelp: $('lookup-help'), warrantySummary: $('warranty-summary'), warrantyDetails: $('warranty-details'), warrantyCoverages: $('warranty-coverages'),
     result: $('result-view'), modelTitle: $('model-title'), modelSubtitle: $('model-subtitle'), matchLabel: $('match-label'), warranty: $('warranty-link'),
-    configuration: $('device-configuration'), configurationLink: $('configuration-link'), slotNote: $('slot-note'),
+    configuration: $('device-configuration'), configurationLink: $('configuration-link'), slotNote: $('slot-note'), thermalNote: $('thermal-note'),
     cpu: $('cpu-tim'), gpu: $('gpu-tim'), inverted: $('inverted-motherboard'), battery: $('battery-connector'), memory: $('memory-slots'), ssd: $('ssd-slots'),
     connectorGroup: $('connector-group'), connectorHelp: $('connector-help'), connectorPopover: $('connector-popover'), connectorMedia: $('connector-media'), connectorCaption: $('connector-caption'),
     tabs: $('diagram-tabs'), diagramContent: $('diagram-content'), figure: $('diagram-figure'), image: $('diagram-image'), caption: $('diagram-caption'), diagramEmpty: $('diagram-empty'), diagramEmptyText: $('diagram-empty-text'),
-    resources: $('resources-list'), sourcesDetails: $('sources-details'), specDetails: $('spec-details'), sources: $('sources-list'), comments: $('comments-list'), commentForm: $('comment-form'), commentText: $('comment-text'), commentMessage: $('comment-message'), commentSubmit: $('comment-submit')
+    resources: $('resources-list'), sourcesDetails: $('sources-details'), specDetails: $('spec-details'), sources: $('sources-list'), comments: $('comments-list'), commentForm: $('comment-form'), commentText: $('comment-text'), commentMessage: $('comment-message'), commentSubmit: $('comment-submit'), commentNickname: $('comment-nickname'), commentUndo: $('comment-undo')
   };
   const state = { brands: [], configLoaded: false, version: 0, brandId: '', model: null, device: null, warranty: null, imageKind: 'screws', matchMode: '', queryBusy: false, commentBusy: false, commentRequest: 0 };
-  const modelCache = new Map();
   const commentsCache = new Map();
+  const commentActions = new Set();
+  const deletedComments = new Map();
+  const commentEpochs = new Map();
   const controllers = { identify: null, models: null, model: null, comments: null };
   const imageLabels = { screws: '螺丝位置', cables: '后盖排线', battery: '电池接口', thermal: '导热位置' };
   let configPromise = null;
@@ -95,7 +97,7 @@
     ui.result.hidden = true; ui.picker.hidden = true; ui.catalogBack.hidden = true; ui.lookupHelp.hidden = true; ui.app.classList.add('is-home');
     ui.modelSearch.value = ''; ui.modelSearch.disabled = false; ui.pickerMessage.textContent = ''; ui.modelOptions.replaceChildren();
     ui.brand.classList.remove('is-error'); ui.brand.removeAttribute('aria-invalid');
-    ui.commentText.value = ''; ui.commentMessage.textContent = ''; ui.commentMessage.classList.remove('is-error');
+    ui.commentText.value = ''; ui.commentMessage.textContent = ''; ui.commentMessage.classList.remove('is-error'); ui.commentUndo.hidden = true;
     setBusy(false);
   }
   async function api(url, options = {}, controller) {
@@ -152,8 +154,7 @@
       if (data.status === 'needs_brand') { requestBrand(data.message); return; }
       if (data.status === 'matched' && data.model?.id) {
         state.brandId = brandId; state.device = data.device || null; state.warranty = data.warranty || null;
-        if (Object.prototype.hasOwnProperty.call(data.model, 'cpuTim') && Array.isArray(data.model.images) && Array.isArray(data.model.resources)) modelCache.set(data.model.id, data.model);
-        await selectModel(data.model.id, 'serial', version); return;
+        await selectModel(data.model.id, 'serial', version, data.model); return;
       }
       if (['not_found', 'not_configured', 'provider_unavailable', 'needs_model'].includes(data.status)) {
         showMessage(data.message || '厂商查询暂时不可用，请稍后重试。', true);
@@ -233,18 +234,17 @@
     setLink(ui.lookupHelp, officialUrl(state.brandId, brandFor(state.brandId)?.warrantyUrl));
     openModelPicker(version);
   }
-  async function selectModel(id, mode, version) {
+  async function selectModel(id, mode, version, identifiedModel = null) {
     setBusy(true);
     ui.modelSearch.disabled = true;
     ui.modelOptions.querySelectorAll('button').forEach(button => { button.disabled = true; });
     try {
-      let model = modelCache.get(id);
+      let model = mode === 'serial' ? identifiedModel : null;
       if (!model) {
         const controller = new AbortController(); controllers.model = controller;
         const data = await api(`/api/models/${encodeURIComponent(id)}`, {}, controller);
         model = data.model;
         if (!model?.id) throw new Error('该型号资料暂时不可用。');
-        modelCache.set(id, model);
       }
       if (version !== state.version) return;
       state.model = model; state.brandId = model.brandId || state.brandId; state.matchMode = mode;
@@ -268,6 +268,11 @@
   function textValue(value) { return typeof value === 'string' && value.trim() ? value : '待确认'; }
   function shortValue(value) { return typeof value === 'string' && value.trim() ? value.split(/[（(；;]/, 1)[0].trim() || value.trim() : ''; }
   function shortMaterial(value) { return shortValue(value) || '待确认'; }
+  function isRepairReference(value) { return typeof value === 'string' && /维修参考|维修用料/.test(value); }
+  function renderMaterial(node, value) {
+    node.textContent = shortMaterial(value).replace(/^官方维修参考[：:]\s*/, '');
+    if (isRepairReference(value)) node.append(element('small', 'material-reference', '维修参考'));
+  }
   function slotValue(value, type) {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return '待确认';
     const label = shortValue(type).replace(new RegExp(`^${value}\\s*个\\s*`), '');
@@ -295,7 +300,10 @@
     ui.configuration.hidden = !configurationText;
     setLink(ui.configurationLink, state.matchMode !== 'catalog' && model.brandId === 'lenovo' ? officialUrl(model.brandId, null, 'configuration') : null);
     renderWarranty();
-    ui.cpu.textContent = shortMaterial(model.cpuTim); ui.gpu.textContent = shortMaterial(model.gpuTim);
+    renderMaterial(ui.cpu, model.cpuTim); renderMaterial(ui.gpu, model.gpuTim);
+    const referenceChips = [['CPU', model.cpuTim], ['GPU', model.gpuTim]].filter(([, value]) => isRepairReference(value)).map(([name]) => name);
+    ui.thermalNote.hidden = !referenceChips.length;
+    ui.thermalNote.textContent = referenceChips.length ? `${referenceChips.join('/')} 为官方维修用料参考；出厂用料未核实。` : '';
     ui.inverted.textContent = model.invertedMotherboard === true ? '是' : model.invertedMotherboard === false ? '否' : '待确认';
     ui.battery.textContent = connectorLabel(model.batteryConnector);
     ui.memory.textContent = slotValue(configuration?.memorySlotsTotal ?? model.memorySlotsTotal, model.memoryType); ui.ssd.textContent = slotValue(model.ssdSlotsTotal, model.ssdType);
@@ -356,7 +364,7 @@
   function renderResources(model) {
     ui.resources.replaceChildren(); ui.sources.replaceChildren(); ui.specDetails.replaceChildren();
     const descriptions = [
-      ['适用范围', model.configurationScope], ['CPU 原厂用料', model.cpuTim], ['GPU 原厂用料', model.gpuTim],
+      ['适用范围', model.configurationScope], ['CPU 用料资料', model.cpuTim], ['GPU 用料资料', model.gpuTim],
       ['内存插槽规格', model.memoryType], ['SSD 插槽规格', model.ssdType],
       ['电池接口说明', typeof model.batteryConnector === 'object' && model.batteryConnector ? model.batteryConnector.description : null]
     ];
@@ -364,10 +372,10 @@
     const resources = Array.isArray(model.resources) ? model.resources : [];
     let count = 0;
     for (const resource of resources) {
-      const link = externalLink(resource.url, `${resource.title || (resource.kind === 'video' ? '拆机视频' : '维修资料')} ↗`);
+      const title = String(resource.title || (resource.kind === 'video' ? '拆机视频' : '维修资料')).replace(/[（(][^）)]*(?:PDF|印刷|第)[^）)]*页[^）)]*[）)]/gi, '').trim();
+      const link = externalLink(resource.url, `${title} ↗`);
       if (!link) continue;
       const row = element('div', 'resource-link'), content = element('div'); content.append(link);
-      if (resource.timestamp !== undefined && resource.timestamp !== null && resource.timestamp !== '') content.append(element('p', 'resource-timestamp', String(resource.timestamp)));
       row.append(resourceIcon(resource.kind), content); ui.resources.append(row); count += 1;
     }
     if (!count) ui.resources.append(element('p', 'muted-empty', '暂无对应型号的拆机资料'));
@@ -382,27 +390,89 @@
   }
   function renderComments(comments) {
     ui.comments.replaceChildren();
+    ui.commentUndo.hidden = !deletedComments.has(state.model?.id);
     if (!comments.length) { ui.comments.append(element('p', 'muted-empty', '暂无维修补充')); return; }
-    for (const comment of comments.slice(0, 2)) {
+    for (const comment of comments.filter(item => !item.deletedAt).slice(0, 2)) {
       const article = element('article', 'comment'); article.append(element('p', 'comment-text', comment.text || ''));
       const date = new Date(comment.createdAt);
       const time = Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
-      article.append(element('p', 'comment-meta', [comment.nickname || '访客', time].filter(Boolean).join(' · '))); ui.comments.append(article);
+      const footer = element('div', 'comment-footer');
+      footer.append(element('p', 'comment-meta', [comment.nickname || '访客', time, comment.updatedAt ? '已编辑' : ''].filter(Boolean).join(' · ')));
+      const actions = element('div', 'comment-actions');
+      const edit = element('button', 'comment-action', '编辑'), remove = element('button', 'comment-action', '删除');
+      edit.type = remove.type = 'button';
+      edit.disabled = remove.disabled = commentActions.has(`${state.model?.id}:${comment.id}`);
+      edit.addEventListener('click', () => openCommentEditor(article, comment));
+      remove.addEventListener('click', async () => { remove.disabled = true; await changeComment(comment, 'delete', {}); remove.disabled = false; });
+      actions.append(edit, remove); footer.append(actions); article.append(footer); ui.comments.append(article);
     }
+  }
+  function currentCommentView(modelId, version) { return version === state.version && state.model?.id === modelId; }
+  function bumpCommentEpoch(modelId) { commentEpochs.set(modelId, (commentEpochs.get(modelId) || 0) + 1); }
+  function commentMessage(text, error = false) { ui.commentMessage.textContent = text; ui.commentMessage.classList.toggle('is-error', error); }
+  function openCommentEditor(article, comment) {
+    if (!state.model || article.querySelector('form')) return;
+    controllers.comments?.abort();
+    const original = [...article.children]; original.forEach(node => { node.hidden = true; });
+    const form = element('form', 'comment-edit-form'); form.noValidate = true;
+    const nickname = element('input', 'comment-edit-nickname'); nickname.type = 'text'; nickname.maxLength = 30;
+    nickname.placeholder = '昵称（选填）'; nickname.setAttribute('aria-label', '编辑昵称'); nickname.value = comment.nickname || '';
+    const text = element('textarea', 'comment-edit-text'); text.maxLength = 1000; text.rows = 3;
+    text.setAttribute('aria-label', '编辑维修补充'); text.value = comment.text || '';
+    const buttons = element('div', 'comment-edit-actions');
+    const save = element('button', 'comment-action', '保存'), cancel = element('button', 'comment-action', '取消');
+    save.type = 'submit'; cancel.type = 'button'; buttons.append(save, cancel);
+    cancel.addEventListener('click', () => { form.remove(); original.forEach(node => { node.hidden = false; }); });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!text.value.trim()) { commentMessage('请输入维修补充。', true); text.focus(); return; }
+      for (const node of [nickname, text, save, cancel]) node.disabled = true;
+      save.textContent = '保存中…';
+      await changeComment(comment, 'edit', { text: text.value.trim(), nickname: nickname.value.trim() });
+      for (const node of [nickname, text, save, cancel]) node.disabled = false;
+      save.textContent = '保存';
+    });
+    form.append(nickname, text, buttons); article.append(form); text.focus();
+  }
+  async function changeComment(comment, action, body) {
+    if (!state.model) return;
+    const modelId = state.model.id, version = state.version, key = `${modelId}:${comment.id}`;
+    if (commentActions.has(key)) return;
+    commentActions.add(key);
+    let changed = null;
+    try {
+      const data = await api(`/api/models/${encodeURIComponent(modelId)}/comments/${encodeURIComponent(comment.id)}/${action}`, { method: 'POST', body: JSON.stringify(body) });
+      if (!data.comment?.id) throw new Error('操作未完成，请重试。');
+      changed = data.comment; bumpCommentEpoch(modelId);
+      const next = (commentsCache.get(modelId) || []).filter(item => item.id !== changed.id && !item.deletedAt);
+      if (!changed.deletedAt) next.push(changed);
+      next.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      commentsCache.set(modelId, next.slice(0, 20));
+      if (action === 'delete') deletedComments.set(modelId, changed);
+      else if (deletedComments.get(modelId)?.id === changed.id) deletedComments.delete(modelId);
+    } catch (error) { if (currentCommentView(modelId, version)) commentMessage(errorMessage(error), true); }
+    finally { commentActions.delete(key); }
+    if (changed && currentCommentView(modelId, version)) {
+      renderComments(commentsCache.get(modelId) || []);
+      commentMessage(action === 'delete' ? '已删除' : action === 'restore' ? '已恢复' : '已保存');
+      loadComments(modelId, version);
+    } else if (changed && state.model?.id === modelId) loadComments(modelId, state.version);
   }
   async function loadComments(modelId, version) {
     const cached = commentsCache.get(modelId);
     if (cached) renderComments(cached);
     else ui.comments.replaceChildren(element('p', 'muted-empty', '正在读取维修补充…'));
+    controllers.comments?.abort();
     const controller = new AbortController(); controllers.comments = controller;
+    const epoch = commentEpochs.get(modelId) || 0;
     try {
       const data = await api(`/api/models/${encodeURIComponent(modelId)}/comments`, {}, controller);
-      if (version !== state.version || state.model?.id !== modelId) return;
-      const received = Array.isArray(data.comments) ? data.comments : [];
-      const comments = [...new Map([...received, ...(commentsCache.get(modelId) || [])].map(comment => [comment.id, comment])).values()]
-        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).slice(0, 20);
+      if (!currentCommentView(modelId, version) || controller !== controllers.comments) return;
+      if (epoch !== (commentEpochs.get(modelId) || 0)) { loadComments(modelId, version); return; }
+      const comments = Array.isArray(data.comments) ? data.comments.filter(item => !item.deletedAt) : [];
+      if (comments.some(item => item.id === deletedComments.get(modelId)?.id)) deletedComments.delete(modelId);
       commentsCache.set(modelId, comments); renderComments(comments);
-    } catch (error) { if (version === state.version && state.model?.id === modelId) ui.comments.replaceChildren(element('p', 'muted-empty', errorMessage(error))); }
+    } catch (error) { if (currentCommentView(modelId, version) && controller === controllers.comments && (!controller.signal.aborted || error.isTimeout)) ui.comments.replaceChildren(element('p', 'muted-empty', errorMessage(error))); }
   }
   async function postComment(event) {
     event.preventDefault();
@@ -412,11 +482,12 @@
     const modelId = state.model.id, version = state.version, request = ++state.commentRequest;
     state.commentBusy = true; ui.commentSubmit.disabled = true; ui.commentSubmit.textContent = '发布中…'; ui.commentMessage.textContent = ''; ui.commentMessage.classList.remove('is-error');
     try {
-      const data = await api(`/api/models/${encodeURIComponent(modelId)}/comments`, { method: 'POST', body: JSON.stringify({ text }) });
+      const data = await api(`/api/models/${encodeURIComponent(modelId)}/comments`, { method: 'POST', body: JSON.stringify({ text, nickname: ui.commentNickname.value.trim() }) });
       if (!data.comment) throw new Error('发布未完成，请稍后重试。');
+      bumpCommentEpoch(modelId);
       const comments = [data.comment, ...(commentsCache.get(modelId) || [])]; commentsCache.set(modelId, comments);
-      if (version !== state.version || state.model?.id !== modelId) return;
-      renderComments(comments); ui.commentText.value = ''; ui.commentMessage.textContent = '已发布';
+      if (version !== state.version || state.model?.id !== modelId) { if (state.model?.id === modelId) loadComments(modelId, state.version); return; }
+      renderComments(comments); ui.commentText.value = ''; ui.commentMessage.textContent = '已发布'; loadComments(modelId, version);
     } catch (error) { if (version === state.version && state.model?.id === modelId) { ui.commentMessage.textContent = errorMessage(error); ui.commentMessage.classList.add('is-error'); } }
     finally { if (request === state.commentRequest) { state.commentBusy = false; ui.commentSubmit.disabled = false; ui.commentSubmit.textContent = '发布'; } }
   }
@@ -447,5 +518,12 @@
   document.addEventListener('click', event => { if (!ui.connectorGroup.contains(event.target)) closeConnector(); });
   ui.image.addEventListener('error', () => { ui.figure.hidden = true; ui.diagramEmpty.hidden = false; ui.diagramEmptyText.textContent = '配图暂时无法加载'; });
   ui.commentForm.addEventListener('submit', postComment);
+  ui.commentUndo.addEventListener('click', async () => {
+    const comment = deletedComments.get(state.model?.id);
+    if (!comment) return;
+    ui.commentUndo.disabled = true;
+    await changeComment(comment, 'restore', {});
+    ui.commentUndo.disabled = false;
+  });
   loadConfig().catch(() => { showMessage('查询服务暂时不可用，请稍后重试。', true); });
 })();

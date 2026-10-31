@@ -17,6 +17,7 @@ const modelB = 'fixture-asus-beta';
 const modelC = 'fixture-lenovo-gamma';
 
 async function fixture(t, extra = {}) {
+  const {beforeStart,...appExtra} = extra;
   const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), 'corgi-query-tests-'));
   const dataDir = path.join(temporaryRoot, 'private');
   const publicDir = path.join(temporaryRoot, 'public');
@@ -52,10 +53,12 @@ async function fixture(t, extra = {}) {
     ] })),
     writeFile(files.serialIndexPath, JSON.stringify({ mappings: [] }))
   ]);
+  if (beforeStart) await beforeStart({dataDir,...files});
 
   let app;
   let baseUrl;
-  const options = { dataDir, publicDir, ...files, origin: allowedOrigin, trustProxy: false, resolver: async () => ({ status: 'not_configured' }), ...extra };
+  const options = { dataDir, publicDir, ...files, origin: allowedOrigin, trustProxy: false,
+    resolver: async () => ({ status: 'not_configured' }), enricher:async () => ({status:'unsupported',fields:{},sources:[]}), ...appExtra };
   async function start() {
     app = await createApp(options);
     app.server.listen(0, '127.0.0.1');
@@ -92,9 +95,9 @@ async function fixture(t, extra = {}) {
       const response = await fetch(baseUrl + route);
       return { status: response.status, body: await response.json() };
     },
-    async post(route, body, origin = allowedOrigin) {
+    async post(route, body, origin = allowedOrigin, headers = {}) {
       const response = await fetch(baseUrl + route, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify(body)
+        method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin, ...headers }, body: JSON.stringify(body)
       });
       return { status: response.status, body: await response.json() };
     },
@@ -655,4 +658,273 @@ test('similar display names alone never promote an OEM record into catalog repai
   const after = (await f.get(`/api/models/${first.model.id}`)).body.model;
   assert.equal(after.id,first.model.id);
   assert.equal(after.cpuTim,null);
+});
+
+test('legacy comment schema gains nullable timestamps without changing existing content or nickname', async t=>{
+  const f = await fixture(t,{beforeStart:async({dataDir})=>{
+    const database = new DatabaseSync(path.join(dataDir,'comments.sqlite'));
+    try {
+      database.exec('CREATE TABLE comments(id TEXT PRIMARY KEY,model_id TEXT NOT NULL,text TEXT NOT NULL,nickname TEXT NOT NULL,created_at TEXT NOT NULL)');
+      database.prepare('INSERT INTO comments VALUES(?,?,?,?,?)').run('fixture-before-migration',modelA,'Fixture untouched legacy text','原有昵称','2024-02-03T04:05:06Z');
+    } finally { database.close(); }
+  }});
+  const comments = (await f.get(`/api/models/${modelA}/comments`)).body.comments;
+  assert.equal(comments.length,1);
+  assert.deepEqual(comments[0],{id:'fixture-before-migration',text:'Fixture untouched legacy text',nickname:'原有昵称',
+    createdAt:'2024-02-03T04:05:06Z',updatedAt:null,deletedAt:null});
+  assert.equal(storedRows(f.dataDir,'SELECT COUNT(*) AS total FROM comment_revisions')[0].total,0);
+  await f.reopen();
+  assert.deepEqual((await f.get(`/api/models/${modelA}/comments`)).body.comments,comments);
+});
+
+test('any visitor can edit, soft-delete and restore comments with prior versions retained and no author credentials', async t=>{
+  const f = await fixture(t);
+  const route = `/api/models/${modelA}/comments`;
+  const original = (await f.post(route,{text:'Fixture original comment',nickname:'原访客'})).body.comment;
+  const endpoint = `${route}/${original.id}`;
+  assert.equal(original.updatedAt,null);
+  assert.equal(original.deletedAt,null);
+  const edited = await f.post(`${endpoint}/edit`,{text:'Fixture revised by another visitor',nickname:'另一位访客'});
+  assert.equal(edited.status,200);
+  assert.equal(edited.body.comment.nickname,'另一位访客');
+  assert.equal(edited.body.comment.text,'Fixture revised by another visitor');
+  assert.equal(edited.body.comment.createdAt,original.createdAt);
+  assert.ok(Number.isFinite(Date.parse(edited.body.comment.updatedAt)));
+  const deleted = await f.post(`${endpoint}/delete`,{});
+  assert.equal(deleted.status,200);
+  assert.equal(deleted.body.deleted,true);
+  assert.ok(Number.isFinite(Date.parse(deleted.body.comment.deletedAt)));
+  assert.deepEqual((await f.get(route)).body.comments,[]);
+  assert.equal((await f.post(`${endpoint}/edit`,{text:'Cannot edit while deleted'})).status,404);
+  const repeatedDelete = await f.post(`${endpoint}/delete`,{});
+  assert.equal(repeatedDelete.body.comment.deletedAt,deleted.body.comment.deletedAt);
+  await f.reopen();
+  assert.deepEqual((await f.get(route)).body.comments,[]);
+  const restored = await f.post(`${endpoint}/restore`,{});
+  assert.equal(restored.status,200);
+  assert.equal(restored.body.comment.deletedAt,null);
+  assert.equal(restored.body.comment.text,edited.body.comment.text);
+  assert.equal(restored.body.comment.nickname,edited.body.comment.nickname);
+  assert.deepEqual((await f.get(route)).body.comments,[restored.body.comment]);
+  assert.equal((await f.post(`${endpoint}/restore`,{})).body.comment.updatedAt,restored.body.comment.updatedAt);
+  const revisions = storedRows(f.dataDir,'SELECT action,text,nickname,created_at,deleted_at FROM comment_revisions WHERE comment_id = ? ORDER BY rowid',original.id);
+  assert.deepEqual(revisions.map(row=>row.action),['edit','delete','restore']);
+  assert.equal(revisions[0].text,original.text);
+  assert.equal(revisions[0].nickname,original.nickname);
+  assert.equal(revisions[0].created_at,original.createdAt);
+  assert.equal(revisions[1].deleted_at,null);
+  assert.equal(revisions[2].deleted_at,deleted.body.comment.deletedAt);
+  assert.equal(storedRows(f.dataDir,'SELECT COUNT(*) AS total FROM comments WHERE id = ?',original.id)[0].total,1);
+});
+
+test('comment mutations work across canonical and legacy aliases but never through another model', async t=>{
+  const identity = {displayName:'Fixture comment alias device',modelCode:'FMCUD00001',manufacturerSku:'FXCRUD1',machineType:'FMC1'};
+  const canonical = 'fixture-comment-canonical';
+  const oldId = legacyModelId('lenovo',identity.modelCode);
+  const skuId = legacyModelId('lenovo',identity.manufacturerSku);
+  const commentId = 'fixture-legacy-mutable-comment';
+  const f = await fixture(t,{resolver:async()=>({device:identity,warranty:{status:'unknown',endDate:null,coverages:[]}})});
+  await f.setModels([{id:canonical,brandId:'lenovo',displayName:'Fixture canonical device',modelCode:'FMC-PLATFORM',manufacturerSku:'FXCRUD1'},
+    {id:'fixture-wrong-comment-model',brandId:'lenovo',displayName:'Fixture unrelated device',modelCode:'UNRELATED'}]);
+  seedLegacyComment(f.dataDir,commentId,oldId,'Fixture legacy text to edit');
+  await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
+  for (const action of ['edit','delete','restore']) {
+    const body = action === 'edit' ? {text:'Wrong-model edit'} : {};
+    assert.equal((await f.post(`/api/models/fixture-wrong-comment-model/comments/${commentId}/${action}`,body)).status,404);
+  }
+  const edit = await f.post(`/api/models/${skuId}/comments/${commentId}/edit`,{text:'Fixture edited through SKU alias',nickname:'跨入口访客'});
+  assert.equal(edit.status,200);
+  assert.equal((await f.get(`/api/models/${canonical}/comments`)).body.comments[0].text,'Fixture edited through SKU alias');
+  assert.equal((await f.post(`/api/models/${canonical}/comments/${commentId}/delete`,{})).status,200);
+  for (const id of [canonical,oldId,skuId]) assert.deepEqual((await f.get(`/api/models/${id}/comments`)).body.comments,[]);
+  assert.equal((await f.post(`/api/models/${oldId}/comments/${commentId}/restore`,{})).status,200);
+  for (const id of [canonical,oldId,skuId]) assert.equal((await f.get(`/api/models/${id}/comments`)).body.comments[0].nickname,'跨入口访客');
+  assert.equal(storedRows(f.dataDir,'SELECT model_id FROM comments WHERE id = ?',commentId)[0].model_id,oldId,'Editing must not rewrite the legacy association row');
+});
+
+test('comment nickname validation defaults explicit blanks, preserves omitted edit nicknames and enforces text limits', async t=>{
+  const f = await fixture(t);
+  const route = `/api/models/${modelA}/comments`;
+  const nickname = '名'.repeat(30);
+  const original = (await f.post(route,{text:'Fixture text',nickname})).body.comment;
+  const endpoint = `${route}/${original.id}/edit`;
+  assert.equal((await f.post(endpoint,{text:'Fixture text-only edit'})).body.comment.nickname,nickname);
+  for (const body of [{text:' '},{text:'字'.repeat(1001)},{text:'Fixture text',nickname:'名'.repeat(31)},
+    {text:'Fixture text',nickname:{}},{text:'Fixture text',image:'data:image/png;base64,AAAA'}]) {
+    assert.equal((await f.post(endpoint,body)).status,400);
+  }
+  const blank = await f.post(endpoint,{text:'Fixture blank nickname',nickname:' \t\n '});
+  assert.equal(blank.body.comment.nickname,'访客');
+  assert.equal((await f.post(route,{text:'Fixture blank create nickname',nickname:'   '})).body.comment.nickname,'访客');
+  assert.equal((await f.post(route,{text:'Fixture too-long create nickname',nickname:'名'.repeat(31)})).status,400);
+  assert.equal(storedRows(f.dataDir,'SELECT COUNT(*) AS total FROM comment_revisions WHERE comment_id = ?',original.id)[0].total,2,'Rejected edits must not create revisions');
+});
+
+test('comment edit/delete/restore require same-origin JSON and reject unknown actions or missing comments', async t=>{
+  const f = await fixture(t);
+  const route = `/api/models/${modelA}/comments`;
+  const original = (await f.post(route,{text:'Fixture guarded comment',nickname:'Fixture visitor'})).body.comment;
+  for (const action of ['edit','delete','restore']) {
+    const endpoint = `${route}/${original.id}/${action}`;
+    const body = action === 'edit' ? {text:'Fixture edited text'} : {};
+    assert.equal((await f.post(endpoint,body,'https://not-the-app.example')).status,403);
+    assert.equal((await f.post(endpoint,body,allowedOrigin,{'Content-Type':'text/plain'})).status,415);
+    assert.equal((await f.get(endpoint)).status,405);
+    assert.equal((await f.post(`${route}/fixture-no-such-comment/${action}`,body)).status,404);
+  }
+  assert.equal((await f.post(`${route}/${original.id}/delete`,{token:'Not needed'})).status,400);
+  assert.equal((await f.post(`${route}/${original.id}/restore`,{text:'Not allowed'})).status,400);
+  assert.equal((await f.post(`${route}/${original.id}/erase`,{})).status,404);
+  assert.deepEqual((await f.get(route)).body.comments,[original]);
+  assert.equal(storedRows(f.dataDir,'SELECT COUNT(*) AS total FROM comment_revisions')[0].total,0);
+});
+
+test('comment mutations share a rate limit while preserving the last accepted edit', async t=>{
+  const f = await fixture(t);
+  const route = `/api/models/${modelA}/comments`;
+  const original = (await f.post(route,{text:'Fixture rate-limited comment'})).body.comment;
+  for (let number=1;number<=20;number++) assert.equal((await f.post(`${route}/${original.id}/edit`,{text:`Fixture revision ${number}`})).status,200);
+  assert.equal((await f.post(`${route}/${original.id}/delete`,{})).status,429);
+  assert.equal((await f.post(`${route}/${original.id}/restore`,{})).status,429);
+  assert.equal((await f.get(route)).body.comments[0].text,'Fixture revision 20');
+  assert.equal(storedRows(f.dataDir,'SELECT COUNT(*) AS total FROM comment_revisions WHERE comment_id = ?',original.id)[0].total,20);
+});
+
+const repairIdentity = {displayName:'Fixture repair notebook',modelCode:'FXMT00001',machineType:'FXMT',manufacturerSku:null};
+const repairWarranty = {status:'expired',startDate:'2021-01-01',endDate:'2023-01-01',coverages:[]};
+function repairResult(fields = {}) {
+  return {status:'enriched',fields:{cpuTim:'Fixture PTM 相变材料（官方维修参考；未逐芯确认原厂）',
+    gpuTim:'Fixture PTM 相变材料（官方维修参考；未逐芯确认原厂）',...fields},sources:[{
+    title:'Fixture official repair matrix',url:'https://seservice.lenovo.com/static_file/tape/tape.html',
+    scope:'Exact fixture machine type FXMT; combined CPU/GPU repair recommendation, not factory certification.',
+    evidenceLevel:'official_repair_reference'
+  }]};
+}
+
+test('complete local materials skip enrichment while manufacturer warranty remains live', async t=>{
+  let lookups=0,enrichments=0;
+  const f=await fixture(t,{resolver:async()=>{lookups++;return {device:repairIdentity,warranty:repairWarranty};},
+    enricher:async()=>{enrichments++;throw new Error('Must not request repair data');}});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture local platform',modelCode:repairIdentity.modelCode,
+    cpuTim:'Local verified CPU material',gpuTim:'Local verified GPU material',verificationStatus:'verified'}]);
+  for(let index=0;index<2;index++){
+    const response=await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
+    assert.equal(response.body.model.cpuTim,'Local verified CPU material');
+    assert.equal(response.body.model.gpuTim,'Local verified GPU material');
+    assert.equal(response.body.warranty.endDate,'2023-01-01');
+  }
+  assert.equal(lookups,2);assert.equal(enrichments,0);
+  assert.equal(storedRows(f.dataDir,'SELECT COUNT(*) AS total FROM model_enrichments')[0].total,0);
+});
+
+test('missing materials fetch once and persist evidence across restart and model detail reads', async t=>{
+  let enrichments=0,lookups=0;
+  const requests=[];
+  const f=await fixture(t,{resolver:async()=>{lookups++;return {device:repairIdentity,warranty:repairWarranty};},
+    enricher:async request=>{requests.push(request);enrichments++;return repairResult();}});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture exact platform',modelCode:repairIdentity.modelCode,cpuTim:null,gpuTim:null}]);
+  const first=await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
+  assert.equal(first.body.model.id,modelC);assert.match(first.body.model.cpuTim,/维修参考/);
+  assert.equal(first.body.model.sources[0].evidenceLevel,'official_repair_reference');
+  assert.equal(first.body.warranty.endDate,'2023-01-01');
+  assert.deepEqual(Object.keys(requests[0]).sort(),['brandId','device','signal']);
+  assert.deepEqual(requests[0].device,{modelCode:repairIdentity.modelCode,manufacturerSku:null,machineType:'FXMT'});
+  assert.ok(requests[0].signal instanceof AbortSignal);assertNoSerial(requests[0]);
+  await f.post(`/api/models/${modelC}/comments`,{text:'Fixture retained comment',nickname:'Fixture visitor'});
+  assert.equal((await f.get(`/api/models/${modelC}`)).body.model.cpuTim,first.body.model.cpuTim);
+  const row=storedRows(f.dataDir,'SELECT status,provider_version,last_checked,retry_after FROM model_enrichments')[0];
+  assert.equal(row.status,'enriched');assert.ok(row.provider_version);assert.ok(Number.isFinite(Date.parse(row.last_checked)));assert.equal(row.retry_after,null);
+  await f.reopen();
+  const repeat=await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
+  assert.equal(repeat.body.model.cpuTim,first.body.model.cpuTim);assert.equal(repeat.body.model.sources[0].scope,first.body.model.sources[0].scope);
+  assert.equal(enrichments,1);assert.equal(lookups,2);
+  assert.equal((await f.get(`/api/models/${modelC}/comments`)).body.comments.length,1);
+});
+
+test('enrichment fills only missing materials without overwriting existing local evidence', async t=>{
+  let calls=0;
+  const f=await fixture(t,{resolver:async()=>({device:repairIdentity,warranty:repairWarranty}),
+    enricher:async()=>{calls++;return repairResult({gpuTim:'Different repair GPU material（官方维修参考）'});}});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture partial platform',modelCode:repairIdentity.modelCode,
+    cpuTim:null,gpuTim:'Existing verified GPU material',sources:[{title:'Factory evidence',url:'https://support.example/factory',evidenceLevel:'factory'}]}]);
+  const response=await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
+  assert.match(response.body.model.cpuTim,/维修参考/);assert.equal(response.body.model.gpuTim,'Existing verified GPU material');
+  assert.equal(response.body.model.sources[0].evidenceLevel,'factory');assert.equal(response.body.model.sources[1].evidenceLevel,'official_repair_reference');
+  await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});assert.equal(calls,1);
+});
+
+test('negative repair results persist for a day and retry after expiry', async t=>{
+  let calls=0;
+  const f=await fixture(t,{resolver:async()=>({device:repairIdentity,warranty:repairWarranty}),
+    enricher:async()=>{calls++;return {status:'not_found',fields:{},sources:[]};}});
+  for(let index=0;index<2;index++)assert.equal((await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body.model.cpuTim,null);
+  const row=storedRows(f.dataDir,'SELECT status,last_checked,retry_after FROM model_enrichments')[0];
+  assert.equal(row.status,'not_found');assert.ok(Date.parse(row.retry_after)-Date.parse(row.last_checked)>=23*60*60*1000);
+  await f.reopen();await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});assert.equal(calls,1);
+  storedRows(f.dataDir,"UPDATE model_enrichments SET retry_after='2000-01-01T00:00:00Z'");
+  await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});assert.equal(calls,2);
+});
+
+test('repair source failure and timeout preserve model and live warranty and can retry', async t=>{
+  let calls=0,timedOutSignal;
+  const f=await fixture(t,{resolver:async()=>({device:repairIdentity,warranty:repairWarranty}),enrichmentTimeoutMs:25,
+    enricher:async({signal})=>{calls++;if(calls===1)throw new Error('Fixture unavailable');if(calls===2){timedOutSignal=signal;return new Promise(()=>{});}return repairResult();}});
+  const query=()=>f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
+  const failed=await query();assert.equal(failed.body.status,'matched');assert.equal(failed.body.warranty.endDate,'2023-01-01');assert.equal(failed.body.model.cpuTim,null);
+  assert.equal(storedRows(f.dataDir,'SELECT status FROM model_enrichments')[0].status,'unavailable');
+  await query();assert.equal(calls,1);
+  storedRows(f.dataDir,"UPDATE model_enrichments SET retry_after='2000-01-01T00:00:00Z'");
+  const started=Date.now(),timedOut=await query();assert.ok(Date.now()-started<1500);assert.equal(timedOutSignal.aborted,true);
+  assert.equal(timedOut.body.status,'matched');assert.equal(timedOut.body.warranty.endDate,'2023-01-01');
+  storedRows(f.dataDir,"UPDATE model_enrichments SET retry_after='2000-01-01T00:00:00Z'");
+  assert.match((await query()).body.model.cpuTim,/维修参考/);assert.equal(calls,3);
+});
+
+test('concurrent exact identities share one enrichment request but each fetches live warranty', async t=>{
+  let release,entered,calls=0,lookups=0;
+  const started=new Promise(resolve=>{entered=resolve;}),pending=new Promise(resolve=>{release=resolve;});
+  const f=await fixture(t,{resolver:async()=>{lookups++;return {device:repairIdentity,warranty:repairWarranty};},
+    enricher:async()=>{calls++;entered();return pending;}});
+  const first=f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});await started;
+  const second=f.post('/api/identify',{serialNumber:registeredSerial,brandId:'lenovo'});
+  await new Promise(resolve=>setTimeout(resolve,20));release(repairResult());
+  const responses=await Promise.all([first,second]);assert.equal(calls,1);assert.equal(lookups,2);
+  for(const response of responses){assert.match(response.body.model.cpuTim,/维修参考/);assert.equal(response.body.warranty.endDate,'2023-01-01');}
+  assert.equal(storedRows(f.dataDir,'SELECT COUNT(*) AS total FROM model_enrichments')[0].total,1);
+});
+
+test('SKU-specific enrichment cannot spread through a shared platform name or another SKU', async t=>{
+  const identities=[{displayName:'Fixture shared OEM platform',modelCode:'Fixture shared OEM platform',manufacturerSku:'FIXSKU-A',machineType:'FXMT'},
+    {displayName:'Fixture shared OEM platform',modelCode:'Fixture shared OEM platform',manufacturerSku:'FIXSKU-B',machineType:'FXMT'}];
+  let selected=0,calls=0;
+  const f=await fixture(t,{resolver:async()=>({device:identities[selected],warranty:repairWarranty}),
+    enricher:async({device})=>{calls++;return repairResult({cpuTim:`${device.manufacturerSku} material（官方维修参考）`});}});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture catalog shared platform',modelCode:identities[0].modelCode,machineTypes:['FXMT']}]);
+  const first=await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});assert.equal(first.body.model.id,modelC);assert.match(first.body.model.cpuTim,/FIXSKU-A/);
+  assert.equal((await f.get(`/api/models/${modelC}`)).body.model.cpuTim,null,'Unscoped platform must not inherit one SKU cache');
+  selected=1;
+  const second=await f.post('/api/identify',{serialNumber:registeredSerial,brandId:'lenovo'});assert.equal(second.body.model.id,modelC);assert.match(second.body.model.cpuTim,/FIXSKU-B/);assert.equal(calls,2);
+});
+
+test('unsupported default brands keep unknown fields and registered/manual matches never enrich', async t=>{
+  const f=await fixture(t,{resolver:async()=>({device:{displayName:'Fixture unsupported brand',modelCode:'FIXTURE-OTHER'},warranty:repairWarranty}),enricher:undefined});
+  const response=await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'asus'});assert.equal(response.body.status,'matched');assert.equal(response.body.model.cpuTim,null);
+  assert.equal(storedRows(f.dataDir,'SELECT status FROM model_enrichments')[0].status,'unsupported');
+  let calls=0;const g=await fixture(t,{enricher:async()=>{calls++;return repairResult();}});await g.register();
+  assert.equal((await g.post('/api/identify',{serialNumber:registeredSerial,brandId:'asus'})).body.matchMethod,'registered');
+  await g.get(`/api/models/${modelA}`);assert.equal(calls,0);
+});
+
+test('enrichment persists only public repair evidence and invalidates old provider versions', async t=>{
+  let calls=0;
+  const f=await fixture(t,{resolver:async()=>({device:repairIdentity,warranty:repairWarranty}),enrichmentVersion:'fixture-repair-v2',
+    enricher:async request=>{calls++;assertNoSerial(request);return {...repairResult(),serialNumber:unknownSerial,warranty:{endDate:'2099-01-01'},
+      configuration:{storage:'Fixture private per-device configuration'},fields:{cpuTim:`Unsafe ${unknownSerial}`,gpuTim:'Factory paste without factory source',ssdSlotsTotal:16},
+      sources:[...repairResult().sources,{title:unknownSerial,url:`https://support.example/${unknownSerial}`,scope:'Unsafe source',evidenceLevel:'factory'}]};}});
+  const first=await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});assert.equal(first.body.model.cpuTim,null);assert.equal(first.body.model.gpuTim,null);assert.equal(first.body.model.ssdSlotsTotal,null);assertNoSerial(first.body);
+  storedRows(f.dataDir,"UPDATE model_enrichments SET provider_version='fixture-repair-v1'");await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});assert.equal(calls,2);
+  const row=storedRows(f.dataDir,'SELECT fields_json,sources_json,provider_version FROM model_enrichments')[0];assert.equal(row.fields_json,'{}');assert.equal(row.sources_json,'[]');assert.equal(row.provider_version,'fixture-repair-v2');
+  await f.stop();for(const file of await readdir(f.dataDir)){
+    const contents=(await readFile(path.join(f.dataDir,file))).toString('utf8').toUpperCase();assert.ok(!contents.includes(unknownSerial));assert.ok(!contents.includes('FIXTURE PRIVATE PER-DEVICE CONFIGURATION'));assert.ok(!contents.includes('2099-01-01'));
+  }
 });
