@@ -35,14 +35,18 @@ h1,h2,h3{font-weight:600}
 .model-picker{margin-top:24px;padding-top:20px;border-top:1px solid var(--line)}
 .picker-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:12px}
 .picker-heading h2{font-size:17px}
+.catalog-notice{font-size:13px;color:var(--muted);margin-bottom:12px}
 .model-search{height:44px;width:100%;padding:0 13px}
 .picker-message{font-size:13px;color:var(--muted);margin-top:10px}
-.model-options{display:grid;gap:8px;margin-top:12px}
+.model-options{display:grid;gap:8px;margin-top:12px;padding:2px;max-height:min(420px,52vh);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
 .model-option{display:flex;justify-content:space-between;gap:20px;align-items:center;text-align:left;width:100%;padding:11px 13px;border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.7)}
 .model-option:hover{border-color:#9dbbc8;background:#f5fafb}
+.model-option>span:first-child{min-width:0;overflow-wrap:anywhere}
 .model-option-title{font-weight:500}
 .model-option-meta{display:block;color:var(--muted);font-size:12px;margin-top:2px}
-.model-option-arrow{color:var(--teal);font-size:20px}
+.model-option-arrow{color:var(--teal);font-size:20px;flex-shrink:0}
+.catalog-back{min-height:36px;padding:3px 0;margin-bottom:3px;border:0;background:transparent;color:var(--teal);font-size:13px}
+.catalog-back:hover{text-decoration:underline}
 .result-view{margin-top:20px}
 .device-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;padding:17px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 .device-name h2{font-size:19px;line-height:1.4}

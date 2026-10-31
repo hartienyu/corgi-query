@@ -4,6 +4,7 @@
   const $ = id => document.getElementById(id);
   const ui = {
     app: $('app'), form: $('search-form'), serial: $('serial-input'), brand: $('brand-select'), query: $('query-button'), message: $('search-message'),
+    picker: $('model-picker'), modelSearch: $('model-search'), pickerMessage: $('picker-message'), modelOptions: $('model-options'), catalogBack: $('catalog-back'),
     lookupHelp: $('lookup-help'), warrantySummary: $('warranty-summary'), warrantyDetails: $('warranty-details'), warrantyCoverages: $('warranty-coverages'),
     result: $('result-view'), modelTitle: $('model-title'), modelSubtitle: $('model-subtitle'), matchLabel: $('match-label'), warranty: $('warranty-link'),
     cpu: $('cpu-tim'), gpu: $('gpu-tim'), inverted: $('inverted-motherboard'), battery: $('battery-connector'), memory: $('memory-slots'), ssd: $('ssd-slots'),
@@ -12,11 +13,13 @@
     resources: $('resources-list'), sourcesDetails: $('sources-details'), specDetails: $('spec-details'), sources: $('sources-list'), comments: $('comments-list'), commentForm: $('comment-form'), commentText: $('comment-text'), commentMessage: $('comment-message'), commentSubmit: $('comment-submit')
   };
   const state = { brands: [], configLoaded: false, version: 0, brandId: '', model: null, device: null, warranty: null, imageKind: 'screws', matchMode: '', queryBusy: false, commentBusy: false, commentRequest: 0 };
+  const modelSearchCache = new Map();
   const modelCache = new Map();
   const commentsCache = new Map();
   const controllers = { identify: null, models: null, model: null, comments: null };
   const imageLabels = { screws: '螺丝位置', cables: '后盖排线', battery: '电池接口', thermal: '导热位置' };
   let configPromise = null;
+  let searchTimer;
   let connectorTimer;
 
   function element(tag, className, text) {
@@ -70,8 +73,9 @@
     state.version += 1;
     state.model = null; state.device = null; state.warranty = null; state.brandId = ''; state.matchMode = '';
     for (const key of Object.keys(controllers)) { controllers[key]?.abort(); controllers[key] = null; }
-    closeConnector();
-    ui.result.hidden = true; ui.lookupHelp.hidden = true; ui.app.classList.add('is-home');
+    clearTimeout(searchTimer); closeConnector();
+    ui.result.hidden = true; ui.picker.hidden = true; ui.catalogBack.hidden = true; ui.lookupHelp.hidden = true; ui.app.classList.add('is-home');
+    ui.modelSearch.value = ''; ui.modelSearch.disabled = false; ui.pickerMessage.textContent = ''; ui.modelOptions.replaceChildren();
     ui.brand.classList.remove('is-error'); ui.brand.removeAttribute('aria-invalid');
     ui.commentText.value = ''; ui.commentMessage.textContent = ''; ui.commentMessage.classList.remove('is-error');
     setBusy(false);
@@ -135,18 +139,88 @@
       }
       if (['not_found', 'not_configured', 'provider_unavailable', 'needs_model'].includes(data.status)) {
         showMessage(data.message || '厂商查询暂时不可用，请稍后重试。', true);
-        setLink(ui.lookupHelp, data.warrantyUrl || brandFor(brandId)?.warrantyUrl); return;
+        setLink(ui.lookupHelp, data.warrantyUrl || brandFor(brandId)?.warrantyUrl);
+        if (brandFor(brandId)) { state.brandId = brandId; setBusy(false); await openModelPicker(version, true); }
+        return;
       }
       throw new Error(data.message || '暂时未能匹配设备，请核对序列号和品牌。');
-    } catch (error) { if (version === state.version) showMessage(errorMessage(error), true); }
+    } catch (error) {
+      if (version === state.version) {
+        showMessage(errorMessage(error), true);
+        const brandId = ui.brand.value || candidateBrand();
+        if (brandFor(brandId)) {
+          state.brandId = brandId; setLink(ui.lookupHelp, brandFor(brandId)?.warrantyUrl);
+          setBusy(false); await openModelPicker(version, true);
+        }
+      }
+    }
     finally { if (version === state.version) setBusy(false); }
   }
   function requestBrand(message) {
     showMessage(message || '品牌未知，请选择品牌。', true);
     ui.brand.classList.add('is-error'); ui.brand.setAttribute('aria-invalid', 'true'); ui.brand.focus();
   }
+  async function openModelPicker(version, resetSearch = false) {
+    if (version !== state.version || !brandFor(state.brandId)) return;
+    state.model = null; state.device = null; state.warranty = null; state.matchMode = '';
+    closeConnector();
+    ui.result.hidden = true; ui.catalogBack.hidden = true; ui.picker.hidden = false;
+    ui.modelSearch.disabled = false; ui.app.classList.remove('is-home');
+    if (resetSearch) ui.modelSearch.value = '';
+    await searchModels(ui.modelSearch.value.trim(), version);
+  }
+  async function searchModels(query, version = state.version) {
+    if (version !== state.version || !state.brandId || ui.picker.hidden) return;
+    controllers.models?.abort();
+    const controller = new AbortController(); controllers.models = controller;
+    const brandId = state.brandId;
+    const cacheKey = `${brandId}:${query}`;
+    ui.pickerMessage.textContent = '正在读取型号资料…'; ui.modelOptions.replaceChildren();
+    try {
+      let models = modelSearchCache.get(cacheKey);
+      if (!models) {
+        const params = new URLSearchParams({ brandId, q: query });
+        const data = await api(`/api/models?${params}`, {}, controller);
+        models = Array.isArray(data.models) ? data.models.filter(model => model?.id && model.brandId === brandId) : [];
+        if (controller.signal.aborted) return;
+        modelSearchCache.set(cacheKey, models);
+      }
+      if (version !== state.version || controller !== controllers.models || controller.signal.aborted || brandId !== state.brandId || ui.picker.hidden) return;
+      ui.modelOptions.replaceChildren();
+      ui.pickerMessage.textContent = models.length ? `显示 ${models.length} 条资料${models.length === 30 ? '，可搜索更多型号' : ''}` : query ? '未找到对应型号，可更换关键词。' : '该品牌暂未收录型号资料。';
+      for (const model of models) {
+        const button = element('button', 'model-option'); button.type = 'button';
+        const labels = element('span'); labels.append(element('span', 'model-option-title', model.displayName || model.modelCode || '未命名型号'));
+        const detail = [model.modelCode, model.year].filter(Boolean).join(' · ');
+        if (detail) labels.append(element('span', 'model-option-meta', detail));
+        button.append(labels, element('span', 'model-option-arrow', '›'));
+        button.addEventListener('click', () => {
+          if (state.queryBusy || ui.picker.hidden || brandId !== state.brandId || version !== state.version) return;
+          const nextVersion = ++state.version;
+          clearTimeout(searchTimer);
+          for (const key of ['models', 'model', 'comments']) { controllers[key]?.abort(); controllers[key] = null; }
+          state.device = null; state.warranty = null;
+          selectModel(model.id, 'catalog', nextVersion);
+        });
+        ui.modelOptions.append(button);
+      }
+    } catch (error) {
+      if (version === state.version && controller === controllers.models && (!controller.signal.aborted || error.isTimeout)) ui.pickerMessage.textContent = errorMessage(error);
+    }
+  }
+  function returnToModelPicker() {
+    if (state.matchMode !== 'catalog') return;
+    const version = ++state.version;
+    clearTimeout(searchTimer);
+    for (const key of Object.keys(controllers)) { controllers[key]?.abort(); controllers[key] = null; }
+    setBusy(false); showMessage('');
+    setLink(ui.lookupHelp, brandFor(state.brandId)?.warrantyUrl);
+    openModelPicker(version);
+  }
   async function selectModel(id, mode, version) {
     setBusy(true);
+    ui.modelSearch.disabled = true;
+    ui.modelOptions.querySelectorAll('button').forEach(button => { button.disabled = true; });
     try {
       let model = modelCache.get(id);
       if (!model) {
@@ -158,11 +232,22 @@
       }
       if (version !== state.version) return;
       state.model = model; state.brandId = model.brandId || state.brandId; state.matchMode = mode;
-      ui.result.hidden = false; ui.app.classList.remove('is-home'); showMessage('');
+      if (mode === 'catalog') { state.device = null; state.warranty = null; }
+      ui.picker.hidden = true; ui.lookupHelp.hidden = true; ui.result.hidden = false; ui.catalogBack.hidden = mode !== 'catalog'; ui.app.classList.remove('is-home'); showMessage('');
       state.imageKind = 'screws'; ui.commentText.value = ''; ui.commentMessage.textContent = ''; ui.commentMessage.classList.remove('is-error');
-      renderModel(model); await loadComments(model.id, version);
-    } catch (error) { if (version === state.version) showMessage(errorMessage(error), true); }
-    finally { if (version === state.version) setBusy(false); }
+      renderModel(model); loadComments(model.id, version);
+    } catch (error) {
+      if (version === state.version) {
+        showMessage(errorMessage(error), true);
+        if (mode === 'catalog' && !ui.picker.hidden) await searchModels(ui.modelSearch.value.trim(), version);
+      }
+    }
+    finally {
+      if (version === state.version) {
+        setBusy(false); ui.modelSearch.disabled = false;
+        ui.modelOptions.querySelectorAll('button').forEach(button => { button.disabled = false; });
+      }
+    }
   }
   function textValue(value) { return typeof value === 'string' && value.trim() ? value : '待确认'; }
   function shortValue(value) { return typeof value === 'string' && value.trim() ? value.split(/[（(；;]/, 1)[0].trim() || value.trim() : ''; }
@@ -181,7 +266,7 @@
   function renderModel(model) {
     ui.modelTitle.textContent = state.device?.displayName || model.displayName || model.modelCode || '设备资料';
     ui.modelSubtitle.textContent = [state.device?.modelCode || model.modelCode, model.year].filter(Boolean).join(' · ');
-    ui.matchLabel.textContent = state.device?.displayName && state.device.displayName !== model.displayName ? `序列号匹配 · 资料型号：${model.displayName}` : '序列号匹配';
+    ui.matchLabel.textContent = state.matchMode === 'catalog' ? '浏览型号资料 · 未核对当前设备' : state.device?.displayName && state.device.displayName !== model.displayName ? `序列号匹配 · 资料型号：${model.displayName}` : '序列号匹配';
     setLink(ui.warranty, state.warranty?.sourceUrl || model.warrantyUrl || brandFor(model.brandId)?.warrantyUrl);
     renderWarranty();
     ui.cpu.textContent = shortMaterial(model.cpuTim); ui.gpu.textContent = shortMaterial(model.gpuTim);
@@ -191,9 +276,9 @@
     renderConnector(); renderDiagram(); renderResources(model);
   }
   function renderWarranty() {
-    const warranty = state.warranty;
+    const warranty = state.matchMode === 'catalog' ? null : state.warranty;
     const labels = { active: '保修中', expired: '已过保', unknown: '状态待确认' };
-    ui.warrantySummary.textContent = warranty ? `${labels[warranty.status] || labels.unknown}${warranty.endDate ? ' · ' + warranty.endDate + ' 到期' : ''}` : '保修：暂未查到';
+    ui.warrantySummary.textContent = state.matchMode === 'catalog' ? '保修：待官网核验' : warranty ? `${labels[warranty.status] || labels.unknown}${warranty.endDate ? ' · ' + warranty.endDate + ' 到期' : ''}` : '保修：暂未查到';
     ui.warrantyCoverages.replaceChildren(); ui.warrantyDetails.open = false;
     const coverages = Array.isArray(warranty?.coverages) ? warranty.coverages : [];
     ui.warrantyDetails.hidden = !coverages.length;
@@ -310,6 +395,12 @@
   ui.form.addEventListener('submit', identify);
   ui.serial.addEventListener('input', () => { resetView(); showMessage(''); updateAutoBrand(); });
   ui.brand.addEventListener('change', () => { resetView(); showMessage(''); updateAutoBrand(); });
+  ui.modelSearch.addEventListener('input', () => {
+    clearTimeout(searchTimer); controllers.models?.abort();
+    const version = state.version, query = ui.modelSearch.value.trim();
+    searchTimer = setTimeout(() => searchModels(query, version), 250);
+  });
+  ui.catalogBack.addEventListener('click', returnToModelPicker);
   ui.tabs.addEventListener('click', event => { const tab = event.target.closest('[data-image-kind]'); if (tab) { state.imageKind = tab.dataset.imageKind; renderDiagram(); } });
   ui.tabs.addEventListener('keydown', event => {
     const tabs = [...ui.tabs.querySelectorAll('[role="tab"]')]; const index = tabs.indexOf(document.activeElement);
