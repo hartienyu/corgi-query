@@ -1,6 +1,6 @@
 {
   "name": "corgi-query",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "柯基查询：响应式笔记本维修资料查询网站",

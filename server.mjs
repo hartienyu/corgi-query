@@ -3,8 +3,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { mkdir, readFile, realpath, stat, writeFile, chmod } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { identify as identifyManufacturer } from './providers/index.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const defaults = [
@@ -64,6 +65,7 @@ function publicModel(value, brands) {
     displayName: cleanText(value.displayName, 180) || value.id,
     modelCode: cleanText(value.modelCode, 100), year: Number.isInteger(value.year) ? value.year : null,
     configurationScope: cleanText(value.configurationScope, 600),
+    machineTypes: Array.isArray(value.machineTypes) ? value.machineTypes.filter(v => typeof v === 'string' && /^[A-Z0-9-]{2,40}$/i.test(v)).map(v => v.toUpperCase()).slice(0, 30) : [],
     cpuTim: cleanText(value.cpuTim, 180), gpuTim: cleanText(value.gpuTim, 180),
     invertedMotherboard: typeof value.invertedMotherboard === 'boolean' ? value.invertedMotherboard : null,
     batteryConnector: connector,
@@ -73,6 +75,37 @@ function publicModel(value, brands) {
     sources: links(value.sources), resources: links(value.resources), images,
     verificationStatus: ['verified', 'reference', 'unverified', 'conflict'].includes(value.verificationStatus) ? value.verificationStatus : 'unverified'
   };
+}
+
+function providerText(value, serial, maximum = 180) {
+  const text = cleanText(value, maximum);
+  return text && !text.toUpperCase().includes(serial) ? text : null;
+}
+
+function providerUrl(value, serial) {
+  const url = safeUrl(value);
+  try { return url && !decodeURIComponent(url).toUpperCase().includes(serial) ? url : null; } catch { return null; }
+}
+
+function publicWarranty(value, serial) {
+  if (!value || typeof value !== 'object') return null;
+  const date = v => {
+    if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return null;
+    const parsed = new Date(v + 'T00:00:00Z');
+    return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === v ? v : null;
+  };
+  const status = v => ['active', 'expired', 'unknown'].includes(v) ? v : 'unknown';
+  const coverages = Array.isArray(value.coverages) ? value.coverages.slice(0, 30).map(item => ({
+    name: providerText(item?.name, serial, 120) || '保修服务',
+    type: ['base', 'extension', 'service'].includes(item?.type) ? item.type : 'service',
+    status: status(item?.status), startDate: date(item?.startDate), endDate: date(item?.endDate),
+    description: providerText(item?.description, serial, 2500),
+    parts: { startDate: date(item?.parts?.startDate), endDate: date(item?.parts?.endDate) },
+    labor: { startDate: date(item?.labor?.startDate), endDate: date(item?.labor?.endDate) },
+    onsite: { startDate: date(item?.onsite?.startDate), endDate: date(item?.onsite?.endDate) }
+  })) : [];
+  return { status: status(value.status), startDate: date(value.startDate), endDate: date(value.endDate), coverages,
+    checkedAt: new Date().toISOString(), sourceUrl: providerUrl(value.sourceUrl, serial) };
 }
 
 async function jsonFile(file, fallback) {
@@ -118,8 +151,12 @@ export async function createApp(options = {}) {
   const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === 'true';
   let resolver = options.resolver || null;
   if (!resolver && process.env.RESOLVER_MODULE) { const extension = await import(pathToFileURL(path.resolve(process.env.RESOLVER_MODULE)).href); resolver = extension.identify; }
+  resolver ||= identifyManufacturer;
+  const discoveredModels = new Map();
   const rates = new Map();
   const rateKey = randomBytes(32);
+  let cachedConfig = null;
+  let cachedSignature = '';
   function limit(req, type, amount) {
     const address = trustProxy ? String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim() : req.socket.remoteAddress;
     const bucketKey = type + ':' + createHmac('sha256', rateKey).update(address || '').digest('hex');
@@ -130,11 +167,18 @@ export async function createApp(options = {}) {
     if (rates.size > 10000) for (const [id, entry] of rates) if (entry.until < now) rates.delete(id);
   }
   async function config() {
-    const overrides = await jsonFile(configPaths.providers, {});
-    const brands = defaults.map(brand => ({ ...brand, warrantyUrl: safeUrl(overrides.brands?.find(b => b.id === brand.id)?.warrantyUrl) }));
-    const catalog = await jsonFile(configPaths.catalog, { models: [] });
-    const models = (Array.isArray(catalog.models) ? catalog.models : []).map(model => publicModel(model, brands)).filter(Boolean);
-    return { brands, models };
+    const signature = (await Promise.all([configPaths.providers, configPaths.catalog].map(async file => {
+      try { const info = await stat(file); return `${info.mtimeMs}:${info.ctimeMs}:${info.size}`; }
+      catch (error) { if (error.code === 'ENOENT') return 'missing'; throw error; }
+    }))).join('|');
+    if (!cachedConfig || signature !== cachedSignature) {
+      const [overrides, catalog] = await Promise.all([jsonFile(configPaths.providers, {}), jsonFile(configPaths.catalog, { models: [] })]);
+      const brands = defaults.map(brand => ({ ...brand, warrantyUrl: safeUrl(overrides.brands?.find(b => b.id === brand.id)?.warrantyUrl) }));
+      const models = (Array.isArray(catalog.models) ? catalog.models : []).map(model => publicModel(model, brands)).filter(Boolean);
+      cachedConfig = { brands, models }; cachedSignature = signature;
+    }
+    const { brands, models } = cachedConfig;
+    return { brands, models: [...models, ...[...discoveredModels.values()].filter(item => !models.some(model => model.id === item.id))] };
   }
   function json(res, status, value) { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); }
   function sameOrigin(req) {
@@ -168,21 +212,43 @@ export async function createApp(options = {}) {
           const index = await jsonFile(configPaths.serialIndex, { mappings: [] });
           const hash = fingerprint(serialNumber);
           const match = Array.isArray(index.mappings) ? index.mappings.find(item => item.fingerprint === hash && (!brandId || item.brandId === brandId)) : null;
-          if (match) {
-            const model = models.find(item => item.id === match.modelId && item.brandId === match.brandId);
-            if (model) return json(res, 200, { status: 'matched', brandId: model.brandId, model, matchMethod: 'registered' });
-          }
           const brandCandidates = guessBrands(serialNumber);
+          if (!brandId && match) brandId = match.brandId;
           if (!brandId && brandCandidates.length === 1) brandId = brandCandidates[0];
           if (!brandId) return json(res, 200, { status: 'needs_brand', brandCandidates, message: '品牌未知，请选择品牌' });
-          if (resolver) {
-            let resolved = null;
-            try { resolved = await resolver({ serialNumber, brandId, signal: AbortSignal.timeout(8000) }); }
-            catch { /* Provider errors never expose a serial or credentials in logs. */ }
-            const model = resolved?.modelId ? models.find(item => item.id === resolved.modelId && item.brandId === brandId) : null;
-            if (model) return json(res, 200, { status: 'matched', brandId, model, matchMethod: 'provider' });
+          let resolved = null;
+          try { resolved = await resolver({ serialNumber, brandId, signal: AbortSignal.timeout(12000) }); }
+          catch { /* Never expose provider errors, serials or credentials in logs. */ }
+          const warranty = publicWarranty(resolved?.warranty, serialNumber);
+          const device = resolved?.device;
+          const modelCode = providerText(device?.modelCode, serialNumber, 100);
+          const deviceName = providerText(device?.displayName, serialNumber, 180);
+          const machineType = providerText(device?.machineType, serialNumber, 40);
+          let model = resolved?.modelId ? models.find(item => item.id === resolved.modelId && item.brandId === brandId) : null;
+          if (!model && modelCode && deviceName) {
+            const matches = models.filter(item => item.brandId === brandId && (item.modelCode?.toUpperCase() === modelCode.toUpperCase() ||
+              (machineType && item.machineTypes.includes(machineType.toUpperCase()))));
+            if (matches.length === 1) model = matches[0];
+            else {
+              const id = `oem-${brandId}-${createHash('sha256').update(modelCode.toUpperCase()).digest('hex').slice(0, 24)}`;
+              const productUrl = providerUrl(device.productUrl, serialNumber);
+              model = publicModel({ id, brandId, displayName: deviceName, modelCode,
+                configurationScope: '厂商序列号查询返回的型号；维修用料与插槽资料尚待补充。',
+                sources: productUrl ? [{ title: '厂商产品资料', url: productUrl }] : [], verificationStatus: 'reference' }, brands);
+              if (discoveredModels.size >= 3000) discoveredModels.delete(discoveredModels.keys().next().value);
+              discoveredModels.set(id, model);
+            }
           }
-          return json(res, 200, { status: 'needs_model', brandId, brandCandidates, message: '暂时无法通过序列号确认型号，请选择具体型号' });
+          if (model) return json(res, 200, { status: 'matched', brandId, model,
+            device: deviceName && modelCode ? { displayName: deviceName, modelCode, machineType } : null,
+            warranty, matchMethod: 'manufacturer' });
+          if (match) {
+            model = models.find(item => item.id === match.modelId && item.brandId === match.brandId);
+            if (model) return json(res, 200, { status: 'matched', brandId: model.brandId, model, warranty, matchMethod: 'registered' });
+          }
+          const status = resolved?.status === 'not_found' ? 'not_found' : resolved?.status === 'not_configured' ? 'not_configured' : 'provider_unavailable';
+          const message = status === 'not_found' ? '厂商未查到此序列号，请核对输入。' : status === 'not_configured' ? '该品牌的序列号与保修查询尚未接通。' : '厂商查询暂时不可用，请稍后重试。';
+          return json(res, 200, { status, brandId, brandCandidates, warrantyUrl: brands.find(item => item.id === brandId)?.warrantyUrl, message });
         }
         if (req.method === 'GET' && pathname === '/api/models') {
           const brandId = url.searchParams.get('brandId');
@@ -233,7 +299,7 @@ export async function createApp(options = {}) {
     }
   }
   const server = http.createServer(handle);
-  server.requestTimeout = 15_000;
+  server.requestTimeout = 20_000;
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;
   return { server, fingerprint, dataDir, close: async () => { if (server.listening) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } db.close(); } };

@@ -3,6 +3,7 @@ ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 DATA_DIR=/var/lib/corgi-query
 WORKDIR /app
 COPY --chown=node:node package.json server.mjs ./
 COPY --chown=node:node public ./public
+COPY --chown=node:node providers ./providers
 RUN mkdir -p /var/lib/corgi-query && chown node:node /var/lib/corgi-query
 USER node
 EXPOSE 3000

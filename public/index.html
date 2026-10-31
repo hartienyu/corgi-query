@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="light">
   <meta name="description" content="按笔记本型号查询维修资料、原厂导热介质和官方保修入口。">
   <title>柯基查询</title>
-  <link rel="stylesheet" href="/styles.css">
-  <script src="/app.js" defer></script>
+  <link rel="stylesheet" href="/styles.css?v=2">
+  <script src="/app.js?v=2" defer></script>
 </head>
 <body>
   <main class="app is-home" id="app">
@@ -25,20 +25,14 @@
           <button class="primary-button query-button" id="query-button" type="submit">查询</button>
         </div>
         <p class="search-message" id="search-message" role="status" aria-live="polite" hidden></p>
+        <a id="lookup-help" class="text-link lookup-help" target="_blank" rel="noopener noreferrer" hidden>前往官网查询 ↗</a>
       </form>
-      <section class="model-picker" id="model-picker" aria-labelledby="model-picker-title" hidden>
-        <div class="picker-heading"><h2 id="model-picker-title">选择具体型号</h2><a id="picker-warranty" class="text-link" target="_blank" rel="noopener noreferrer" hidden>官网保修 <span aria-hidden="true">↗</span></a></div>
-        <label class="sr-only" for="model-search">搜索同品牌型号</label>
-        <input id="model-search" class="model-search" placeholder="输入铭牌上的型号，搜索已收录资料" autocomplete="off" maxlength="100">
-        <p class="picker-message" id="picker-message" role="status" aria-live="polite"></p>
-        <div class="model-options" id="model-options" aria-label="已收录型号"></div>
-      </section>
     </section>
 
     <section class="result-view" id="result-view" aria-labelledby="model-title" hidden>
       <div class="device-heading">
         <div class="device-name"><h2 id="model-title"></h2><p id="model-subtitle"></p><span class="match-label" id="match-label"></span></div>
-        <div class="warranty"><span>保修：待官网核验</span><a id="warranty-link" class="text-link" target="_blank" rel="noopener noreferrer" hidden>官网保修 <span aria-hidden="true">↗</span></a></div>
+        <div class="warranty"><span id="warranty-summary">保修：暂未查到</span><a id="warranty-link" class="text-link" target="_blank" rel="noopener noreferrer" hidden>官网保修 <span aria-hidden="true">↗</span></a><details id="warranty-details" hidden><summary>保修明细</summary><div id="warranty-coverages"></div></details></div>
       </div>
       <dl class="specifications">
         <div class="spec-group thermal-group"><div class="thermal-line"><dt>CPU</dt><dd id="cpu-tim">待确认</dd></div><div class="thermal-line"><dt>GPU</dt><dd id="gpu-tim">待确认</dd></div></div>

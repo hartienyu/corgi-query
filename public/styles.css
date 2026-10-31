@@ -51,6 +51,14 @@ h1,h2,h3{font-weight:600}
 .match-label{display:inline-block;margin-top:5px;font-size:11px;line-height:1.4;color:#7c8c95}
 .warranty{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:10px 18px;padding-top:2px;font-size:13px;color:var(--muted)}
 .text-link{white-space:nowrap}
+.lookup-help{display:inline-block;margin-top:7px;font-size:13px}
+.warranty{max-width:390px;position:relative}
+.warranty details{width:100%;text-align:right}
+.warranty summary{cursor:pointer}
+.warranty details[open] #warranty-coverages{position:absolute;z-index:6;right:0;top:100%;width:380px;max-width:calc(100vw - 48px);max-height:420px;overflow:auto;padding:8px 16px 16px;border:1px solid var(--line);border-radius:9px;background:#fff;box-shadow:0 10px 30px rgba(36,54,64,.13);text-align:left}
+.warranty-coverage{padding-top:9px;font-size:12px;overflow-wrap:anywhere}
+.warranty-coverage strong{font-weight:500;color:var(--ink)}
+.coverage-description{max-width:360px;margin-top:4px;white-space:pre-line}
 .specifications{display:grid;grid-template-columns:1fr .88fr 1.25fr 1.07fr 1fr;padding:17px 0;border-bottom:1px solid var(--line)}
 .spec-group{padding:0 18px;border-left:1px solid var(--line);min-width:0}
 .spec-group:first-child{padding-left:0;border-left:0}

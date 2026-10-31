@@ -53,7 +53,7 @@ async function fixture(t, extra = {}) {
 
   let app;
   let baseUrl;
-  const options = { dataDir, publicDir, ...files, origin: allowedOrigin, trustProxy: false, ...extra };
+  const options = { dataDir, publicDir, ...files, origin: allowedOrigin, trustProxy: false, resolver: async () => ({ status: 'not_configured' }), ...extra };
   async function start() {
     app = await createApp(options);
     app.server.listen(0, '127.0.0.1');
@@ -123,18 +123,18 @@ test('unknown serial asks for a brand without inventing a match or echoing the s
   assertNoSerial(result.body);
 });
 
-test('brand candidates and explicit brands require manual model selection without a real mapping', async t => {
+test('brand candidates never substitute a manual model choice for manufacturer identification', async t => {
   const f = await fixture(t);
   const guessed = await f.post('/api/identify', { serialNumber: 'PFTEST1234' });
   assert.equal(guessed.status, 200);
-  assert.equal(guessed.body.status, 'needs_model');
+  assert.equal(guessed.body.status, 'not_configured');
   assert.equal(guessed.body.brandId, 'lenovo');
   assert.deepEqual(guessed.body.brandCandidates, ['lenovo']);
   assert.equal(guessed.body.model, undefined);
   assertNoSerial(guessed.body, ['PFTEST1234']);
 
   const selected = await f.post('/api/identify', { serialNumber: unknownSerial, brandId: 'asus' });
-  assert.equal(selected.body.status, 'needs_model');
+  assert.equal(selected.body.status, 'not_configured');
   assert.equal(selected.body.brandId, 'asus');
   assert.equal(selected.body.model, undefined);
   assertNoSerial(selected.body);
@@ -152,7 +152,7 @@ test('only a registered fingerprint matches and an incompatible selected brand c
   assertNoSerial(result.body);
 
   const incompatible = await f.post('/api/identify', { serialNumber: registeredSerial, brandId: 'lenovo' });
-  assert.equal(incompatible.body.status, 'needs_model');
+  assert.equal(incompatible.body.status, 'not_configured');
   assert.equal(incompatible.body.model, undefined);
   assertNoSerial(incompatible.body);
 });
@@ -278,4 +278,57 @@ test('identification and provider failures do not return or persist raw serials'
     const contents = (await readFile(path.join(f.dataDir, file))).toString('utf8').toUpperCase();
     for (const serial of [registeredSerial, unknownSerial]) assert.ok(!contents.includes(serial), `${file} must not contain a raw serial`);
   }
+});
+
+test('manufacturer identity and separate hardware/service coverage work without a catalog match', async t => {
+  const f = await fixture(t, { resolver: async () => ({
+    device: { displayName: 'Fixture manufacturer notebook', modelCode: 'FIXTURE-OEM-MTM', machineType: 'FX42', productUrl: 'https://support.example/product/fixture' },
+    warranty: { status: 'expired', startDate: '2021-01-01', endDate: '2023-01-01', sourceUrl: 'https://support.example/warranty', coverages: [
+      { name: 'Hardware extension', type: 'extension', status: 'expired', startDate: '2022-01-02', endDate: '2023-01-01', description: 'Battery excluded', parts: { endDate: '2023-01-01' } },
+      { name: 'Software advice', type: 'service', status: 'active', startDate: '2021-01-01', endDate: '2041-01-01' }
+    ] }
+  }) });
+  const response = await f.post('/api/identify', { serialNumber: unknownSerial, brandId: 'lenovo' });
+  assert.equal(response.body.status, 'matched');
+  assert.equal(response.body.matchMethod, 'manufacturer');
+  assert.equal(response.body.device.modelCode, 'FIXTURE-OEM-MTM');
+  assert.equal(response.body.warranty.endDate, '2023-01-01');
+  assert.equal(response.body.warranty.coverages[1].type, 'service');
+  assert.equal(response.body.warranty.coverages[0].description, 'Battery excluded');
+  assert.equal(response.body.warranty.coverages[0].parts.endDate, '2023-01-01');
+  assert.equal(response.body.model.cpuTim, null);
+  assert.equal(response.body.model.memorySlotsTotal, null);
+  assertNoSerial(response.body);
+  const id = response.body.model.id;
+  assert.equal((await f.get(`/api/models/${id}`)).body.model.displayName, 'Fixture manufacturer notebook');
+  assert.deepEqual((await f.get(`/api/models/${id}/comments`)).body.comments, []);
+  const repeat = await f.post('/api/identify', { serialNumber: unknownSerial, brandId: 'lenovo' });
+  assert.equal(repeat.body.model.id, id);
+});
+
+test('manufacturer partial failure preserves model identity and never manufactures warranty dates', async t => {
+  const f = await fixture(t, { resolver: async () => ({
+    device: { displayName: 'Fixture partial notebook', modelCode: 'FIXTURE-PARTIAL-MTM' },
+    warranty: { status: 'unknown', endDate: '2023-02-31', coverages: [] }
+  }) });
+  const response = await f.post('/api/identify', { serialNumber: unknownSerial, brandId: 'lenovo' });
+  assert.equal(response.body.status, 'matched');
+  assert.equal(response.body.warranty.status, 'unknown');
+  assert.equal(response.body.warranty.endDate, null);
+  assertNoSerial(response.body);
+});
+
+test('manufacturer public fields drop any accidental serial-bearing text or links', async t => {
+  const f = await fixture(t, { resolver: async () => ({
+    device: { displayName: 'Fixture privacy notebook', modelCode: 'FIXTURE-PRIVACY', productUrl: `https://support.example/${unknownSerial}` },
+    warranty: { status: 'unknown', sourceUrl: `https://support.example/?sn=${unknownSerial}`, coverages: [
+      { name: unknownSerial, description: `private ${unknownSerial}`, type: 'service' }
+    ] }
+  }) });
+  const response = await f.post('/api/identify', { serialNumber: unknownSerial, brandId: 'lenovo' });
+  assert.equal(response.body.status, 'matched');
+  assert.equal(response.body.warranty.sourceUrl, null);
+  assert.equal(response.body.warranty.coverages[0].description, null);
+  assert.deepEqual(response.body.model.sources, []);
+  assertNoSerial(response.body);
 });
