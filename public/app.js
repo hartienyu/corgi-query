@@ -371,10 +371,12 @@
     for (const [label, value] of descriptions) if (typeof value === 'string' && value.trim()) ui.specDetails.append(element('p', '', `${label}：${value}`));
     const resources = Array.isArray(model.resources) ? model.resources : [];
     let count = 0;
+    const resourceUrls = new Set();
     for (const resource of resources) {
       const title = String(resource.title || (resource.kind === 'video' ? '拆机视频' : '维修资料')).replace(/[（(][^）)]*(?:PDF|印刷|第)[^）)]*页[^）)]*[）)]/gi, '').trim();
       const link = externalLink(resource.url, `${title} ↗`);
-      if (!link) continue;
+      if (!link || resourceUrls.has(link.href)) continue;
+      resourceUrls.add(link.href);
       const row = element('div', 'resource-link'), content = element('div'); content.append(link);
       row.append(resourceIcon(resource.kind), content); ui.resources.append(row); count += 1;
     }
