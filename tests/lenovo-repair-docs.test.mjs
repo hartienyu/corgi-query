@@ -67,6 +67,79 @@ test('CPU or GPU fields require literal chip labels and carry a repair-use sourc
   assert.ok(result.sources.some(item=>item.evidenceLevel==='official_repair_reference'));
 });
 
+test('a known official HMM is parsed directly, independently verified and cached without directory requests',async()=>{
+  const {enrich,calls}=setup({text:hmm({area:'CPU',material:'Fixture-Paste'})});
+  const partials=[];
+  const input={...request,model:{resources:[{kind:'manual',url:docUrl+'#page=40'}]},onPartial:result=>partials.push(result)};
+  const result=await enrich(input);
+  assert.equal(result.fields.cpuTim,'Fixture-Paste（官方维修用料）');assert.equal(result.fields.gpuTim,undefined);
+  assert.equal(result.resources[0].url,docUrl+'#page=2');assert.deepEqual(calls,[docUrl]);assert.equal(partials.length,1);
+  await enrich({...input,model:{sources:[{title:'Hardware Maintenance Manual',url:docUrl+'#page=2'}]}});
+  assert.deepEqual(calls,[docUrl]);
+});
+
+test('known HMM filename hints still verify an exact public platform when no machine type is available',async()=>{
+  const {enrich,calls}=setup({text:hmm({area:'GPU',graphics:'DIS'})});
+  const result=await enrich({brandId:'lenovo',model:{displayName:'Fixture Book 14 G6+ AHP',sources:[{url:docUrl}]}});
+  assert.equal(result.fields.gpuTim,'7958-SP（官方维修用料）');assert.equal(result.fields.gpuType,'discrete');assert.deepEqual(calls,[docUrl]);
+});
+
+test('a known PDF for the wrong machine type falls back to the directory without inheriting its materials',async()=>{
+  const wrongUrl='https://download.lenovo.com/consumer/mobiles_pub/wrong_hmm.pdf';
+  const calls=[];
+  const enrich=createLenovoRepairDocsEnricher({pdfTextImpl:async bytes=>Buffer.from(bytes).toString().endsWith('wrong')?hmm({mt:'FX88',area:'CPU',material:'Wrong-Paste'}):hmm({area:'CPU',material:'Right-Paste'}),fetchImpl:async url=>{
+    calls.push(url);
+    if(url===wrongUrl)return new Response('%PDF-wrong');
+    if(url===docUrl)return new Response('%PDF-right');
+    if(url===INDEX_URL)return new Response('<script src="/ca/en/api/v4/contents/cdn/ht505031_1.js"></script>');
+    if(url.endsWith('/ht505031_1.js'))return new Response(wrap(index));
+    if(url==='https://support.lenovo.com/us/en/solutions/ht111111')return new Response('<script src="/us/en/api/v4/contents/cdn/ht111111_2.js"></script>');
+    if(url.endsWith('/ht111111_2.js'))return new Response(wrap(article));
+    throw Error('Unexpected request');
+  }});
+  const result=await enrich({...request,model:{resources:[{kind:'manual',url:wrongUrl}]}});
+  assert.equal(result.fields.cpuTim,'Right-Paste（官方维修用料）');assert.ok(!JSON.stringify(result).includes('Wrong-Paste'));
+  assert.equal(calls[0],wrongUrl);assert.ok(calls.includes(INDEX_URL));
+});
+
+test('untrusted, serial-bearing and unrelated PDF hints are skipped before fetching',async()=>{
+  const {enrich,calls}=setup({indexBody:''});
+  const result=await enrich({...request,model:{resources:[
+    {kind:'manual',url:'https://untrusted.example/fixture_hmm.pdf'},
+    {kind:'manual',url:docUrl+'?sn=private'},
+    {kind:'manual',url:docUrl.replace('https:','http:')},
+    {kind:'manual',url:'https://support.lenovo.com/fixture_hmm.pdf'},
+    {kind:'specification',url:'https://download.lenovo.com/fixture-specification.pdf'}
+  ]}});
+  assert.equal(result.status,'not_found');assert.deepEqual(calls,[INDEX_URL,'https://pcsupport.lenovo.com/ca/en/api/v4/contents/cdn/ht505031_1.js']);
+});
+
+test('direct HMM hints deduplicate page fragments and are limited to two candidates before directory fallback',async()=>{
+  const calls=[];
+  const urls=[1,2,3].map(value=>`https://download.lenovo.com/fixture-${value}_hmm.pdf`);
+  const enrich=createLenovoRepairDocsEnricher({pdfTextImpl:async()=>hmm({mt:'FX88',material:'Wrong-Paste'}),fetchImpl:async url=>{
+    calls.push(url);
+    if(urls.includes(url))return new Response('%PDF-fixture');
+    if(url===INDEX_URL)return new Response('<script src="/ca/en/api/v4/contents/cdn/ht505031_1.js"></script>');
+    if(url.endsWith('/ht505031_1.js'))return new Response(wrap(''));
+    throw Error('Unexpected request');
+  }});
+  const result=await enrich({...request,model:{resources:[urls[0],urls[0]+'#page=2',urls[1],urls[2]].map(url=>({kind:'manual',url}))}});
+  assert.equal(result.status,'not_found');assert.deepEqual(calls.slice(0,2),urls.slice(0,2));assert.ok(!calls.includes(urls[2]));assert.equal(calls.length,4);
+});
+
+test('direct HMM document cache expires without bypassing PDF size limits',async()=>{
+  let now=0,calls=0,conversions=0;
+  const enrich=createLenovoRepairDocsEnricher({now:()=>now,cacheTtlMs:10,pdfTextImpl:async()=>{conversions++;return hmm();},fetchImpl:async url=>{
+    assert.equal(url,docUrl);calls++;return new Response('%PDF-fixture');
+  }});
+  const input={...request,model:{resources:[{kind:'manual',url:docUrl}]}};
+  assert.equal((await enrich(input)).status,'enriched');await enrich(input);assert.equal(calls,1);
+  now=11;await enrich(input);assert.equal(calls,2);assert.equal(conversions,2);
+  const oversized=setup({indexBody:'',pdfResponse:()=>new Response('%PDF-fixture',{headers:{'content-length':'20000001'}})});
+  const result=await oversized.enrich(input);assert.equal(result.status,'unavailable');assert.deepEqual(result.fields,{});
+});
+
 test('exact matched platform scopes classify UMA or DIS only when every thermal table agrees',async()=>{
   const thermal=text=>text.slice(text.indexOf('Type, quantity,'));
   for(const [graphics,expected] of [['UMA','integrated'],['DIS','discrete'],['UMA models','integrated'],['',''],['UMA / DIS',''],['UMA, selected models','']]) {

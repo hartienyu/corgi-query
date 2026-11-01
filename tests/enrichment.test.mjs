@@ -80,6 +80,60 @@ test('bare four-character Lenovo machine type resolves thermal fields without a 
   assert.equal(result.status,'enriched');assert.match(result.fields.cpuTim,/标准导热膏/);
 });
 
+test('catalog-only platform names and PSREF keys can use exact unanimous matrix rows without an MT',async()=>{
+  let downloads=0;
+  const enrich=createLenovoThermalEnricher({fetchImpl:async()=>{downloads++;return response(page([
+    ['Fixture Notebook 14 G6+ AMD','FX01','PTM795X series'],['Fixture Notebook 14 G6+ AMD','FX02','PTM795X series']
+  ]));}});
+  for(const model of [{displayName:'Lenovo Fixture Notebook 14 G6+ (AMD)'},{modelCode:'Fixture_Notebook_14_G6plus_AMD',displayName:'Fixture Notebook 14 G6+ AMD'}]) {
+    const result=await enrich({brandId:'lenovo',model});
+    assert.equal(result.status,'enriched');assert.match(result.fields.cpuTim,/PTM795X/);assert.match(result.fields.gpuTim,/PTM795X/);
+    assert.match(result.sources[0].scope,/完整平台名称精确匹配/);assert.match(result.sources[0].scope,/FX01\/FX02/);
+  }
+  assert.equal(downloads,1);
+});
+
+test('exact-name thermal lookup keeps generations, suffixes and conflicting materials separate',async()=>{
+  const enrich=createLenovoThermalEnricher({fetchImpl:async()=>response(page([
+    ['Fixture Notebook 14 G6+ AMD','FX01','Standard'],['Fixture Notebook 14 G6+ AMD','FX02','PTM795X series'],
+    ['Fixture Notebook 14 G6 AMD','FX03','Standard'],['Fixture Notebook 14 G7 AMD','FX04','PTM795X series'],
+    ['Fixture Notebook 14 G6 Intel','FX05','Standard']
+  ]))});
+  assert.equal((await enrich({brandId:'lenovo',model:{displayName:'Fixture Notebook 14 G6+ AMD'}})).status,'not_found');
+  for(const name of ['Fixture Notebook 14','Fixture Notebook 14 G6','Fixture Notebook 14 G6+ Intel','Fixture Notebook 14 G8 AMD','FixtureNotebook14G6AMD']) {
+    assert.equal((await enrich({brandId:'lenovo',model:{displayName:name}})).status,'not_found',name);
+  }
+  assert.match((await enrich({brandId:'lenovo',model:{modelCode:'Fixture_Notebook_14_G6_AMD'}})).fields.cpuTim,/标准导热膏/);
+  assert.match((await enrich({brandId:'lenovo',model:{modelCode:'Lenovo_Fixture_Notebook_14_G6_AMD'}})).fields.cpuTim,/标准导热膏/);
+});
+
+test('explicit and derived machine types take precedence over exact platform names and never fall back after a miss',async()=>{
+  const enrich=createLenovoThermalEnricher({fetchImpl:async()=>response(page([
+    ['Fixture Notebook 1','FX01','Standard'],['Fixture Notebook 2','FX02','PTM795X series']
+  ]))});
+  const byMt=await enrich({brandId:'lenovo',device:{machineType:'FX02'},model:{displayName:'Fixture Notebook 1'}});
+  assert.match(byMt.fields.cpuTim,/PTM795X/);assert.match(byMt.sources[0].scope,/机器类型 FX02/);
+  const byCode=await enrich({brandId:'lenovo',device:{modelCode:'FX02000ABC'},model:{displayName:'Fixture Notebook 1'}});
+  assert.match(byCode.fields.cpuTim,/PTM795X/);
+  assert.equal((await enrich({brandId:'lenovo',device:{machineType:'FX99'},model:{displayName:'Fixture Notebook 1'}})).status,'not_found');
+  assert.equal((await enrich({brandId:'lenovo',device:{modelCode:'FX99000ABC'},model:{displayName:'Fixture Notebook 1'}})).status,'not_found');
+  assert.equal((await enrich({brandId:'lenovo',device:{machineType:'FX01',modelCode:'FX02000ABC'},model:{displayName:'Fixture Notebook 1'}})).status,'not_found');
+});
+
+test('exact platform lookup normalizes Gen typography without merging generations or variant tokens',async()=>{
+  const enrich=createLenovoThermalEnricher({fetchImpl:async()=>response(page([
+    ['ThinkPad Fixture Gen3 AMD','FX01','Standard'],['ThinkPad Fixture Gen4 AMD','FX02','PTM795X series']
+  ]))});
+  for(const model of [{displayName:'ThinkPad Fixture Gen 3 (AMD)'},{modelCode:'ThinkPad_Fixture_Gen_3_AMD'}]) {
+    const result=await enrich({brandId:'lenovo',model});assert.match(result.fields.cpuTim,/标准导热膏/);
+  }
+  assert.match((await enrich({brandId:'lenovo',model:{displayName:'ThinkPad Fixture Gen 4 AMD'}})).fields.cpuTim,/PTM795X/);
+  for(const displayName of ['ThinkPad Fixture Gen 31 AMD','ThinkPad Fixture Gen 5 AMD','ThinkPad Fixture Gen 3 Intel',
+    'ThinkPad Fixture Gen 3+ AMD','Fixture Gen 3 AMD','ThinkPad Fixture Gen 3']) {
+    assert.equal((await enrich({brandId:'lenovo',model:{displayName}})).status,'not_found',displayName);
+  }
+});
+
 test('an existing manual entry still permits missing guide specifications and China search is shared',async()=>{
   let calls=0;
   const enrich=createRepairEnricher({specifications:async()=>({status:'not_found'}),manuals:async()=>({status:'not_found'}),
@@ -140,4 +194,20 @@ test('ambiguous graphics remain unknown and other brands never use Lenovo repair
   const lenovo=await enrich({brandId:'lenovo',missing:['gpuType']});
   const other=await enrich({brandId:'hp',missing:['gpuType']});
   assert.equal(repairs,1);assert.deepEqual(lenovo.fields,{});assert.deepEqual(other.fields,{});
+});
+
+test('repair fallback receives newly discovered official manual links within the same job',async()=>{
+  let release;const manualReady=new Promise(resolve=>release=resolve);
+  const discovered={kind:'manual',title:'Official HMM',url:'https://download.lenovo.com/fixture_hmm.pdf'};
+  const existing={kind:'manual',title:'Existing HMM',url:'https://download.lenovo.com/existing_hmm.pdf'};
+  const enrich=createRepairEnricher({thermal:async()=>{await manualReady;return {status:'not_found'};},
+    manuals:async()=>{queueMicrotask(release);return {status:'enriched',resources:[discovered]};},
+    repairDocs:async input=>{
+      assert.ok(input.model.resources.some(item=>item.url===existing.url));
+      assert.ok(input.model.resources.some(item=>item.url===discovered.url));
+      assert.ok(!JSON.stringify(input).includes('FIXTURE-PRIVATE-SERIAL'));
+      return {status:'enriched',fields:{cpuTim:'Fixture CPU paste',gpuTim:'Fixture GPU paste'}};
+    }});
+  const result=await enrich({brandId:'lenovo',model:{resources:[existing]},device:{serialNumber:'FIXTURE-PRIVATE-SERIAL'},missing:['cpuTim','gpuTim','manual']});
+  assert.equal(result.fields.cpuTim,'Fixture CPU paste');assert.equal(result.fields.gpuTim,'Fixture GPU paste');
 });

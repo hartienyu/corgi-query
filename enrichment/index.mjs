@@ -4,7 +4,7 @@ import { enrichOfficialManuals, PROVIDER_VERSION as MANUALS_VERSION } from './of
 import { enrichLenovoCn, PROVIDER_VERSION as CN_VERSION } from './lenovo-cn.mjs';
 import { enrichLenovoRepairDocs, PROVIDER_VERSION as REPAIR_VERSION } from './lenovo-repair-docs.mjs';
 
-export const ENRICHMENT_VERSION = `repair-enrichment-v5:${THERMAL_VERSION}:${SPECS_VERSION}:${MANUALS_VERSION}:${CN_VERSION}:${REPAIR_VERSION}`;
+export const ENRICHMENT_VERSION = `repair-enrichment-v6:${THERMAL_VERSION}:${SPECS_VERSION}:${MANUALS_VERSION}:${CN_VERSION}:${REPAIR_VERSION}`;
 const targets = ['cpuTim','gpuTim','gpuType','memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType','manual','specification'];
 
 export function createRepairEnricher({thermal = enrichLenovoThermal, specifications = enrichOfficialSpecs, manuals = enrichOfficialManuals, china = enrichLenovoCn, repairDocs = enrichLenovoRepairDocs} = {}) {
@@ -50,7 +50,11 @@ export function createRepairEnricher({thermal = enrichLenovoThermal, specificati
     let repairPending;
     function repairFallback() {
       if(brandId!=='lenovo'||signal?.aborted)return Promise.resolve(null);
-      if(!repairPending)repairPending=run(repairDocs);
+      if(!repairPending){
+        const partial=snapshot();
+        repairPending=run(repairDocs,{model:{...model,resources:[...(model.resources||[]),...partial.resources],
+          sources:[...(model.sources||[]),...partial.sources]}});
+      }
       return repairPending;
     }
     const pending=[];

@@ -1,5 +1,5 @@
 // Public OEM service-reference data. Never receives a serial or unit configuration.
-export const PROVIDER_VERSION = 'lenovo-thermal-matrix-v1';
+export const PROVIDER_VERSION = 'lenovo-thermal-matrix-v3';
 const SOURCE = 'https://seservice.lenovo.com/static_file/tape/tape.html';
 
 function plain(value) {
@@ -8,6 +8,14 @@ function plain(value) {
     return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ' ';
   }).replace(/&(?:nbsp|amp|lt|gt|quot|apos);/gi, entity => ({'&nbsp;':' ', '&amp;':'&', '&lt;':'<', '&gt;':'>', '&quot;':'"', '&apos;':"'"}[entity.toLowerCase()]))
     .replace(/\s+/g, ' ').trim();
+}
+
+function platformName(value) {
+  if (typeof value !== 'string' || value.length > 180) return '';
+  // Keep complete words, generations and the '+' variant marker. Only the
+  // optional vendor prefix and punctuation/spacing used by PSREF keys differ.
+  return value.normalize('NFKC').trim().toLowerCase().replace(/[^\p{L}\p{N}+]+/gu, ' ')
+    .trim().replace(/\s+/g, ' ').replace(/^lenovo\s+/, '').replace(/\bgen\s+(\d+)\b/g, 'gen$1');
 }
 
 export function parseThermalMatrix(html) {
@@ -78,7 +86,7 @@ export function createLenovoThermalEnricher({fetchImpl = globalThis.fetch, timeo
     })().finally(() => { pending = null; });
     return pending;
   }
-  return async function enrich({brandId, device, signal} = {}) {
+  return async function enrich({brandId, device, model = {}, signal} = {}) {
     const base = {providerVersion:PROVIDER_VERSION};
     if (brandId !== 'lenovo') return {...base,status:'unsupported'};
     if (signal?.aborted) return {...base,status:'unavailable'};
@@ -87,9 +95,14 @@ export function createLenovoThermalEnricher({fetchImpl = globalThis.fetch, timeo
     const supplied = typeof device?.machineType === 'string' ? device.machineType.toUpperCase() : '';
     if (supplied && (!/^[A-Z0-9]{4}$/.test(supplied) || (derived && derived !== supplied))) return {...base,status:'not_found'};
     const type = supplied || derived;
-    if (!type) return {...base,status:'not_found'};
+    const names = new Set([device?.displayName,model.displayName,model.modelCode].map(platformName).filter(name => name.length >= 7));
+    if (!type && !names.size) return {...base,status:'not_found'};
     try {
-      const rows = (await abortable(matrix(), signal)).filter(row => row.machineTypes.includes(type));
+      const matrixRows = await abortable(matrix(), signal);
+      // A submitted MT always governs. Names are only an exact platform lookup
+      // for catalog-only identities that have no MT; never a fuzzy fallback
+      // after a known/unknown MT misses its official row.
+      const rows = matrixRows.filter(row => type ? row.machineTypes.includes(type) : names.has(platformName(row.name)));
       if (signal?.aborted) return {...base,status:'unavailable'};
       if (!rows.length) return {...base,status:'not_found'};
       if (new Set(rows.map(row => row.material.toLowerCase())).size !== 1) return {...base,status:'not_found'};
@@ -97,7 +110,7 @@ export function createLenovoThermalEnricher({fetchImpl = globalThis.fetch, timeo
       if (!fields) return {...base,status:'not_found'};
       return {...base,status:'enriched',fields,sources:[{
         title:'联想官方维修用料参考',url:SOURCE,kind:'official',evidenceLevel:'official_repair_reference',
-        scope:`机器类型 ${type}；官方名称 ${rows[0].name}；GPU/CPU Grease 列：${rows[0].material}。这是维修用料参考。官方 Notes 1 说明 CPU/GPU 可能使用不同材料；Standard 的具体维修推荐见 Notes 2，相变材料见 Notes 3。不能据此确认逐芯出厂材料或已维修实物。`
+        scope:`${type ? `机器类型 ${type}` : `完整平台名称精确匹配 ${[...new Set(rows.map(row => row.name))].join(' / ')}；涵盖机器类型 ${[...new Set(rows.flatMap(row => row.machineTypes))].join('/')}`}；官方名称 ${rows[0].name}；GPU/CPU Grease 列：${rows[0].material}。这是维修用料参考。官方 Notes 1 说明 CPU/GPU 可能使用不同材料；Standard 的具体维修推荐见 Notes 2，相变材料见 Notes 3。不能据此确认逐芯出厂材料或已维修实物。`
       }]};
     } catch { return {...base,status:'unavailable'}; }
   };

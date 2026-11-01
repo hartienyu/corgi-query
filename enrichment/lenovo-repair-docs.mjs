@@ -1,9 +1,10 @@
-// Discover original repair documents through Lenovo's public repair-video index.
+// Read known original repair documents, then discover missing ones through the
+// public repair-video index. A catalog link is a candidate, never applicability.
 // Nearby family names select document candidates only; the PDF must independently
 // list the exact machine type before any material-table information is accepted.
 import {extractPdfText} from './official-specs.mjs';
 
-export const PROVIDER_VERSION='lenovo-repair-docs-v2';
+export const PROVIDER_VERSION='lenovo-repair-docs-v3';
 export const INDEX_URL='https://pcsupport.lenovo.com/ca/en/products/laptops-and-netbooks/solutions/ht505031-parts-removal-and-replacement-videos-pcs-and-smart-devices';
 const HOSTS=new Set(['support.lenovo.com','pcsupport.lenovo.com','download.lenovo.com']);
 const clean=value=>String(value||'').replace(/<[^>]*>/g,' ').replace(/&amp;/gi,'&').replace(/&nbsp;|&#160;/gi,' ').replace(/&#39;|&apos;/gi,"'").replace(/&quot;/gi,'"').replace(/\s+/g,' ').trim();
@@ -75,6 +76,38 @@ function scopedGraphicsType(tables){
   });
   return types.length&&types[0]&&types.every(type=>type===types[0])?types[0]:null;
 }
+function manualHints(model){
+  const hints=[];
+  for(const item of [...(Array.isArray(model.resources)?model.resources:[]),...(Array.isArray(model.sources)?model.sources:[])]){
+    const safe=officialRepairUrl(item?.url);if(!safe)continue;
+    const url=new URL(safe);
+    if(url.hostname!=='download.lenovo.com'||!/\.pdf$/i.test(url.pathname)||
+      !(item.kind==='manual'||/Hardware Maintenance Manual|\bHMM\b|维修手册|維修手冊/i.test(clean(item.title))||/_hmm(?:[._-]|$)/i.test(url.pathname)))continue;
+    // Page fragments select a viewer position, not a different PDF. Normalize
+    // them before deduplication and the bounded document cache lookup.
+    url.hash='';if(!hints.includes(url.href))hints.push(url.href);
+    if(hints.length===2)break;
+  }
+  return hints;
+}
+function manualResult(parsed,target,url,base){
+  const found=matchManual(parsed,target);if(!found)return null;
+  const tables=parsed.thermal.filter(table=>normal(table.platform)===normal(found.name));
+  const materials=[...new Set(tables.flatMap(table=>table.rows.map(row=>row.material)))];
+  const materialText=materials.length===1?materials[0]:null;
+  const scope=`官方维修手册适用型号表：${found.name}，机器类型 ${found.machineTypes.join('/')}。${tables.length?'导热用料原文：'+tables.map(table=>table.scope+': '+table.rows.map(row=>row.area+'='+row.material).join(', ')).join('；')+'。未将区域字母自动映射为 CPU/GPU。':'未从相近型号继承硬件字段。'}`;
+  const title=materialText?`联想官方维修手册 · 导热用料表：${materialText}`:'联想官方维修手册';
+  const result={...base,fields:{},status:'enriched',sources:[{title:'联想官方维修手册',url,scope,evidenceLevel:'official_specification'}],resources:[{title,url:tables[0]?.page?url+'#page='+tables[0].page:url,kind:'manual',scope}]};
+  const gpuType=scopedGraphicsType(tables);if(gpuType)result.fields.gpuType=gpuType;
+  // Literal CPU/GPU area labels are safe; unlabelled a/b regions remain
+  // in the linked table instead of being guessed from a picture.
+  for(const role of ['CPU','GPU']){
+    const values=tables.flatMap(table=>table.rows.filter(row=>row.area.toUpperCase()===role).map(row=>row.material));
+    if(values.length&&tables.every(table=>table.rows.some(row=>row.area.toUpperCase()===role))&&new Set(values).size===1)result.fields[role==='CPU'?'cpuTim':'gpuTim']=values[0]+'（官方维修用料）';
+  }
+  if(result.fields.cpuTim||result.fields.gpuTim)result.sources.push({title:'联想官方导热用料表',url,scope,evidenceLevel:'official_repair_reference'});
+  return result;
+}
 async function responseBytes(response,maximum){
   if(Number(response.headers.get('content-length'))>maximum){await response.body?.cancel();throw Error('oversized_response');}
   const reader=response.body?.getReader();if(!reader)throw Error('invalid_body');let total=0;const parts=[];
@@ -117,6 +150,15 @@ export function createLenovoRepairDocsEnricher({fetchImpl=globalThis.fetch,pdfTe
     const target=identity(device,model);if(!target||!target.machineType&&!target.names.length)return {...base,status:'not_found'};
     let unavailable=false;
     try{
+      // An already known official PDF avoids four directory/article requests.
+      // Its body must still independently verify the exact public identity.
+      for(const url of manualHints(model)){
+        if(signal?.aborted)break;
+        let parsed;try{parsed=await manual(url,signal);}catch{unavailable=true;continue;}
+        const result=manualResult(parsed,target,url,base);if(!result)continue;
+        try{onPartial?.(result);}catch{}return result;
+      }
+      if(signal?.aborted)return {...base,status:'unavailable'};
       const index=parseRepairIndex(await article(INDEX_URL,signal));
       const exact=index.filter(row=>target.machineType&&row.machineTypes.includes(target.machineType));
       const candidates=(exact.length?exact:index.filter(row=>target.families.includes(row.family))).slice(0,2);
@@ -129,21 +171,7 @@ export function createLenovoRepairDocsEnricher({fetchImpl=globalThis.fetch,pdfTe
         }).slice(0,1);
         for(const url of links){
           let parsed;try{parsed=await manual(url,signal);}catch{unavailable=true;continue;}
-          const found=matchManual(parsed,target);if(!found)continue;
-          const tables=parsed.thermal.filter(table=>normal(table.platform)===normal(found.name));
-          const materials=[...new Set(tables.flatMap(table=>table.rows.map(row=>row.material)))];
-          const materialText=materials.length===1?materials[0]:null;
-          const scope=`官方维修手册适用型号表：${found.name}，机器类型 ${found.machineTypes.join('/')}。${tables.length?'导热用料原文：'+tables.map(table=>table.scope+': '+table.rows.map(row=>row.area+'='+row.material).join(', ')).join('；')+'。未将区域字母自动映射为 CPU/GPU。':'未从相近型号继承硬件字段。'}`;
-          const title=materialText?`联想官方维修手册 · 导热用料表：${materialText}`:'联想官方维修手册';
-          const result={...base,status:'enriched',sources:[{title:'联想官方维修手册',url,scope,evidenceLevel:'official_specification'}],resources:[{title,url:tables[0]?.page?url+'#page='+tables[0].page:url,kind:'manual',scope}]};
-          const gpuType=scopedGraphicsType(tables);if(gpuType)result.fields.gpuType=gpuType;
-          // Literal CPU/GPU area labels are safe; unlabelled a/b regions remain
-          // in the linked table instead of being guessed from a picture.
-          for(const role of ['CPU','GPU']){
-            const values=tables.flatMap(table=>table.rows.filter(row=>row.area.toUpperCase()===role).map(row=>row.material));
-            if(values.length&&tables.every(table=>table.rows.some(row=>row.area.toUpperCase()===role))&&new Set(values).size===1)result.fields[role==='CPU'?'cpuTim':'gpuTim']=values[0]+'（官方维修用料）';
-          }
-          if(result.fields.cpuTim||result.fields.gpuTim)result.sources.push({title:'联想官方导热用料表',url,scope,evidenceLevel:'official_repair_reference'});
+          const result=manualResult(parsed,target,url,base);if(!result)continue;
           try{onPartial?.(result);}catch{}return result;
         }
       }

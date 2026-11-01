@@ -363,7 +363,16 @@
   }
   function slotValue(value, type) {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return '待确认';
-    const label = (typeof type === 'string' ? type.trim() : '').replace(new RegExp(`^${value}\\s*个\\s*`), '');
+    let label = (typeof type === 'string' ? type.trim() : '').replace(/[®™]/g, '').replace(new RegExp(`^${value}\\s*个\\s*`), '');
+    const counts = {one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:8,nine:9,ten:10,eleven:11,twelve:12,thirteen:13,fourteen:14,fifteen:15,sixteen:16};
+    const repeated = /^(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen)\s+(?:[x×]\s*)?(.+?)\s+(?:slots?|sockets?)(?=$|[\s,，;；.(（:：])/i.exec(label);
+    if (repeated) {
+      const count = /^\d+$/.test(repeated[1]) ? Number(repeated[1]) : counts[repeated[1].toLowerCase()];
+      const remainder = label.slice(repeated[0].length);
+      // Remove only an agreeing, single slot-count phrase. A layout with per-slot
+      // counts or configuration alternatives keeps its full original wording.
+      if (count === value && !/\b(?:and|or|slots?|sockets?)\b|二选一|互斥/i.test(repeated[2] + remainder)) label = repeated[2] + remainder;
+    }
     return `${value} 个${label ? ' ' + label : ''}`;
   }
   function connectorLabel(connector) {
