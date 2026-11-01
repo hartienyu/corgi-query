@@ -6,7 +6,7 @@ import path from 'node:path';
 import {parseThermalMatrix} from './lenovo-thermal.mjs';
 import {parseLenovoProductResolver} from './official-manuals.mjs';
 
-export const PROVIDER_VERSION = 'official-specs-v1';
+export const PROVIDER_VERSION = 'official-specs-v2';
 const TREE = 'https://psref.lenovo.com/api/ph/ProductCategoryTree';
 const MATRIX = 'https://seservice.lenovo.com/static_file/tape/tape.html';
 const HOSTS = {
@@ -51,7 +51,33 @@ function memoryCount(value) {
 }
 
 function storageCount(value) {
-  if(!value||conditional(value)||/\b(?:WWAN|WLAN|wireless|HDD)\b|2\.5\s*(?:inch|in\b|["”])/i.test(value)) return null;
+  if(!value||conditional(value)||/\b(?:WWAN|WLAN|wireless)\b/i.test(value)) return null;
+  // Count SSD sockets independently of a separately labelled 2.5-inch HDD bay.
+  // Repeated battery/layout variants establish a total only when each explicit
+  // branch gives the same M.2 socket count.
+  const variants=value.split(/\bModels?\s+(?:with|without)\s+/i);
+  if(variants.length>1) {
+    if(variants[0].trim()) return null;
+    const counts=variants.slice(1).map(branch=>{
+      const colon=branch.indexOf(':');
+      return colon<0?null:storageCount(branch.slice(colon+1));
+    });
+    return counts.length&&counts[0]!==null&&counts.every(count=>count===counts[0])?counts[0]:null;
+  }
+  if(/\bor\b/i.test(value)) return null;
+  const bullets=value.split(/[•\n]/).map(part=>part.trim()).filter(Boolean);
+  if(bullets.length>1) {
+    const summary=new RegExp(`^(${COUNT})\\s+M\\.2\\s+slots?[:.]?$`,'i').exec(bullets[0]);
+    if(summary) {
+      const detailCount=storageCount(bullets.slice(1).join(' '));
+      return detailCount===number(summary[1])?detailCount:null;
+    }
+  }
+  if(bullets.length>1&&/\bHDD\b|2\.5\s*(?:inch|in\b|["”])/i.test(value)) {
+    // An introductory drive summary can repeat the following socket bullets.
+    // Use the labelled socket breakdown once; never add the summary to it.
+    if(bullets.slice(1).some(part=>/\bM\.2\b.*\bslots?\b/i.test(part))) value=bullets.slice(1).join(' ');
+  }
   const total=new RegExp(`^\\s*(${COUNT})\\s+M\\.2\\b[^;\\n]*?\\bslots?\\b`,'i').exec(value);
   // A leading total governs the following per-slot breakdown.
   if(total) {
@@ -267,7 +293,7 @@ export function createOfficialSpecsEnricher({fetchImpl=globalThis.fetch,pdfTextI
     }
     if(!candidates.length) {
       const code=text(device?.modelCode).toUpperCase(), supplied=text(device?.machineType).toUpperCase();
-      const derived=/^[A-Z0-9]{7,12}$/.test(code)?code.slice(0,4):'';
+      const derived=/^(?:[A-Z0-9]{4}|[A-Z0-9]{7,12})$/.test(code)?code.slice(0,4):'';
       if(supplied&&derived&&supplied!==derived) return null;
       const type=supplied||derived;
       if(/^[A-Z0-9]{4}$/.test(type)) {

@@ -39,7 +39,7 @@ async function boundedText(response, maximum) {
 
 function identityFor(device,model) {
   const code=text(device?.modelCode,100)?.toUpperCase();
-  const derived=code&&/^[A-Z0-9]{7,12}$/.test(code)?code.slice(0,4):null;
+  const derived=code&&/^(?:[A-Z0-9]{4}|[A-Z0-9]{7,12})$/.test(code)?code.slice(0,4):null;
   const supplied=text(device?.machineType,20)?.toUpperCase();
   if(supplied&&(!/^[A-Z0-9]{4}$/.test(supplied)||derived&&supplied!==derived))return null;
   const machineType=supplied||derived;

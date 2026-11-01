@@ -83,7 +83,7 @@ export function createLenovoThermalEnricher({fetchImpl = globalThis.fetch, timeo
     if (brandId !== 'lenovo') return {...base,status:'unsupported'};
     if (signal?.aborted) return {...base,status:'unavailable'};
     const code = typeof device?.modelCode === 'string' ? device.modelCode.toUpperCase() : '';
-    const derived = /^[A-Z0-9]{7,12}$/.test(code) ? code.slice(0, 4) : null;
+    const derived = /^(?:[A-Z0-9]{4}|[A-Z0-9]{7,12})$/.test(code) ? code.slice(0, 4) : null;
     const supplied = typeof device?.machineType === 'string' ? device.machineType.toUpperCase() : '';
     if (supplied && (!/^[A-Z0-9]{4}$/.test(supplied) || (derived && derived !== supplied))) return {...base,status:'not_found'};
     const type = supplied || derived;

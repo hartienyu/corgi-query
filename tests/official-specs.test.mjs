@@ -28,13 +28,23 @@ test('soldered memory does not become a socket and multiple supported SSD length
   assert.equal(mixed.memorySlotsTotal,1);assert.match(mixed.memoryType,/含板载内存/);
 });
 
-test('conditional layouts, WLAN or HDD mixed positions never get a guessed SSD count',()=>{
-  for(const value of ['One or two M.2 2280 slots depending on models','Two M.2 slots, one for WLAN and one for SSD','One M.2 2280 slot and one 2.5 inch HDD slot','One M.2 2280 slot or one M.2 2242 slot, selected models']) {
+test('conditional layouts and WLAN positions never get a guessed SSD count',()=>{
+  for(const value of ['One or two M.2 2280 slots depending on models','Two M.2 slots, one for WLAN and one for SSD','One M.2 2280 slot or one M.2 2242 slot, selected models']) {
     const result=parsePsrefSpecificationHtml(page('Fixture Notebook 1',{StorageSlot:value}));
     assert.equal(result.fields.ssdSlotsTotal,undefined,value);assert.equal(result.fields.ssdType,value);
   }
   assert.equal(parsePsrefSpecificationHtml(page('Fixture Notebook 1',{StorageSupport:'Up to two drives, 2x M.2 2280 SSD'})).fields.ssdSlotsTotal,undefined);
   assert.equal(parsePsrefSpecificationHtml(page('Fixture Notebook 1',{MemorySlots:'One or two SO-DIMM slots depending on models'})).fields.memorySlotsTotal,undefined);
+});
+
+test('explicit SSD sockets remain countable alongside HDD bays and invariant battery layouts',()=>{
+  const fields=value=>parsePsrefSpecificationHtml(page('Fixture Notebook 1',{StorageSlot:value})).fields;
+  assert.equal(fields('One M.2 2280 PCIe 3.0 x4 slot and one 2.5 inch HDD slot').ssdSlotsTotal,1);
+  assert.equal(fields('One 2.5 inch HDD slot and two M.2 2280 PCIe 4.0 x4 slots').ssdSlotsTotal,2);
+  const first='Models with 45Wh or 57Wh battery: one 2.5" drive slot + one M.2 slot • One 2.5" SATA HDD slot • One M.2 2280 PCIe 3.0 x4 slot ';
+  assert.equal(fields(first+'Models with 70Wh battery: one M.2 slot • One M.2 2280 PCIe 3.0 x4 slot').ssdSlotsTotal,1);
+  assert.equal(fields(first+'Models with 70Wh battery: two M.2 slots').ssdSlotsTotal,undefined);
+  assert.equal(fields('One M.2 2280 slot or one 2.5 inch HDD slot').ssdSlotsTotal,undefined);
 });
 
 test('explicit separate SSD positions are counted once while a stated total governs its breakdown',()=>{

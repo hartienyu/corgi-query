@@ -58,10 +58,41 @@ test('a failed document provider preserves completed thermal and specification r
   const partials=[];
   const enrich=createRepairEnricher({thermal:async()=>({status:'enriched',fields:{cpuTim:'Fixture paste'},sources:[]}),
     specifications:async()=>({status:'enriched',fields:{ssdSlotsTotal:2,ssdType:'M.2 2280 PCIe 4.0 x4'},resources:[],sources:[]}),
-    manuals:async()=>{throw Error('Official directory temporarily unavailable');}});
+    manuals:async()=>{throw Error('Official directory temporarily unavailable');},china:async()=>({status:'not_found'})});
   const result=await enrich({brandId:'lenovo',device:{},onPartial:value=>partials.push(value)});
   assert.equal(result.status,'unavailable');assert.equal(result.fields.cpuTim,'Fixture paste');assert.equal(result.fields.ssdSlotsTotal,2);
-  assert.equal(partials.length,3);assert.equal(partials.at(-1).fields.ssdSlotsTotal,2);
+  assert.equal(partials.length,4);assert.equal(partials.at(-1).fields.ssdSlotsTotal,2);
+});
+
+test('China-only platforms fall back by public model identity while a known manual skips the China search',async()=>{
+  let searches=0;const privateSerial='FIXTURE-PRIVATE-SERIAL';
+  const china=async input=>{searches++;assert.ok(!JSON.stringify(input).includes(privateSerial));return {status:'enriched',fields:{},resources:[{kind:'manual',url:'https://iknow.lenovo.com.cn/detail/123'}],sources:[]};};
+  const make=manuals=>createRepairEnricher({manuals,china});
+  const missing=await make(async()=>({status:'not_found'}))({brandId:'lenovo',device:{modelCode:'FX01',serialNumber:privateSerial},missing:['manual']});
+  assert.equal(searches,1);assert.equal(missing.resources.length,1);
+  await make(async()=>({status:'enriched',resources:[{kind:'manuals',url:'https://pcsupport.lenovo.com/fixture'}]}))({brandId:'lenovo',missing:['manual']});
+  assert.equal(searches,1);
+});
+
+test('bare four-character Lenovo machine type resolves thermal fields without a full MTM',async()=>{
+  const enrich=createLenovoThermalEnricher({fetchImpl:async()=>response(page([['Fixture','FX01','Standard']]))});
+  const result=await enrich({brandId:'lenovo',device:{modelCode:'FX01'}});
+  assert.equal(result.status,'enriched');assert.match(result.fields.cpuTim,/标准导热膏/);
+});
+
+test('China fallback starts before a slow specification finishes and preserves a verified article when PDF work aborts',async()=>{
+  const controller=new AbortController();const partials=[];
+  const enrich=createRepairEnricher({
+    specifications:async input=>new Promise(resolve=>input.signal.addEventListener('abort',()=>resolve({status:'unavailable'}),{once:true})),
+    manuals:async()=>({status:'not_found'}),
+    china:async input=>{
+      input.onPartial({status:'enriched',resources:[{kind:'manual',url:'https://iknow.lenovo.com.cn/detail/123'}]});
+      controller.abort();throw Error('PDF deadline');
+    }
+  });
+  const result=await enrich({brandId:'lenovo',missing:['manual','ssdSlotsTotal'],signal:controller.signal,onPartial:value=>partials.push(value)});
+  assert.equal(result.status,'unavailable');assert.equal(result.resources.length,1);
+  assert.ok(partials.some(value=>value.resources.some(item=>item.kind==='manual')));
 });
 
 test('official documents can enrich resources without inventing any specification fields',async()=>{

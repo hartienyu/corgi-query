@@ -100,6 +100,19 @@ test('Lenovo normalizes verified identity and keeps hardware expiry separate fro
   ]);
 });
 
+test('Lenovo keeps a four-character machine type and derives MT from supported complete MTM lengths', async ()=>{
+  for (const mtm of ['FX10','FX11000AAA','FX120000000A']) {
+    const result = await resolverWith({machine:{...syntheticMachine,MTM:mtm},configuration:[]})({serialNumber:syntheticSerial,brandId:'lenovo'});
+    assert.equal(result.device.modelCode,mtm);
+    assert.equal(result.device.machineType,mtm.slice(0,4));
+    assert.ok(result.device.lookupKeys.includes(mtm.slice(0,4)));
+  }
+  for (const mtm of ['FX1','FX100','FX1000','FX10-000AA','FX100000000AA']) {
+    const result = await resolverWith({machine:{...syntheticMachine,MTM:mtm},configuration:[]})({serialNumber:syntheticSerial,brandId:'lenovo'});
+    assert.equal(result.device.machineType,null,mtm);
+  }
+});
+
 test('Lenovo derives main hardware coverage from explicit service classes when baseinfo is absent', async ()=>{
   const warranty = warrantyFixture();
   warranty.baseinfo = [];

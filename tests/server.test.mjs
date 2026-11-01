@@ -438,6 +438,37 @@ test('factory configuration is whitelisted, preserves explicit zero RAM slots an
   assertNoSerial(response.body);
 });
 
+test('explicit official Lenovo RAM slot counts improve only this device response, including zero, without leaking configuration to enrichers or persistence', async t=>{
+  for (const count of [0,2]) await t.test(String(count),async sub=>{
+    const requests=[];
+    const f=await fixture(sub,{resolver:async()=>({device:{displayName:'Fixture explicit RAM device',modelCode:`FXC${count}000AAA`,machineType:`FXC${count}`,
+      configuration:{memory:'16GB (8GB x2)',memorySlotsTotal:count,sourceUrl:'https://newsupport.lenovo.com.cn/deviceDeploy.html'}}}),
+      enricher:async input=>{requests.push(input);return {status:'not_found'};}});
+    const response=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+    assert.equal(response.model.memorySlotsTotal,count);
+    assert.ok(response.model.sources.some(source=>source.url==='https://newsupport.lenovo.com.cn/deviceDeploy.html'));
+    assert.ok(requests.every(input=>!JSON.stringify(input).includes('16GB')));
+    const detail=(await f.get(`/api/models/${response.model.id}`)).body.model;
+    assert.equal(detail.memorySlotsTotal,null,'Per-device configuration must not become a general platform fact');
+    assert.ok(storedRows(f.dataDir,'SELECT fields_json FROM model_enrichments').every(row=>!Object.hasOwn(JSON.parse(row.fields_json),'memorySlotsTotal')));
+  });
+  const f=await fixture(t,{resolver:async()=>({device:{displayName:'Fixture existing zero RAM platform',modelCode:'FXCZ000AAA',machineType:'FXCZ',
+    configuration:{memorySlotsTotal:2,sourceUrl:'https://newsupport.lenovo.com.cn/deviceDeploy.html'}}})});
+  await f.setModels([{id:modelC,brandId:'lenovo',modelCode:'FXCZ000AAA',displayName:'Fixture local no-RAM-slot platform',memorySlotsTotal:0}]);
+  assert.equal((await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body.model.memorySlotsTotal,0);
+});
+
+test('installed RAM capacities and nonofficial or serial-bearing configuration URLs never fill repair slot counts', async t=>{
+  for (const configuration of [
+    {memory:'16GB (8GB x2)',sourceUrl:'https://newsupport.lenovo.com.cn/deviceDeploy.html'},
+    {memorySlotsTotal:2,sourceUrl:'https://unrelated.example/deviceDeploy.html'},
+    {memorySlotsTotal:2,sourceUrl:`https://newsupport.lenovo.com.cn/deviceDeploy.html?sn=${unknownSerial}`}
+  ]) {
+    const f=await fixture(t,{resolver:async()=>({device:{displayName:'Fixture unverified RAM device',modelCode:'FXNONE000A',configuration}})});
+    assert.equal((await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body.model.memorySlotsTotal,null);
+  }
+});
+
 test('HP official warranty metadata allows a 16.1 slug, strips unknown fields and preserves the verification notice', async t=>{
   const metadata = {seriesId:'1234567',modelId:'7654321',slug:'fixture-hp-16.1-inch-laptop',sku:'FXSKUA1'};
   const f = await fixture(t,{resolver:async()=>({
@@ -1128,4 +1159,96 @@ test('a slow specification provider cannot discard completed material enrichment
   const retryDelay=Date.parse(row.retry_after)-Date.parse(row.last_checked);
   assert.ok(retryDelay>0&&retryDelay<=65000,'A partial network timeout must use the short failure retry interval');
   await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});assert.equal(calls,1);
+});
+
+function platformBridgeResult(key, fields = {}) {
+  const url=`https://psref.lenovo.com/syspool/Sys/PDF/Fixture/${key}/${key}_Spec.PDF`;
+  return {status:'enriched',fields:{...localSpecificationFields,...fields},
+    sources:[{title:'Fixture verified platform specification',url,scope:'Exact official product resolver, PSREF platform and document body agree.',evidenceLevel:'official_specification'}],
+    resources:[{title:'Fixture verified specification',url,kind:'specification',scope:'Exact fixture platform body verified.'},
+      {title:'Fixture official platform page',url:`https://psref.lenovo.com/product/${key}`,kind:'product',scope:'Exact fixture PSREF platform.'}]};
+}
+
+test('verified official platform evidence joins arbitrary MTs to local catalog records immediately with local fields winning', async t=>{
+  for (const [type,key] of [['FX31','Fixture_Family_Alpha'],['FX42','Fixture_Family_Beta'],['FX53','Fixture_Family_Gamma']]) await t.test(type,async sub=>{
+    const identity={displayName:`Fixture OEM sales name ${type}`,modelCode:type==='FX31'?type:`${type}000AAA`,machineType:type};
+    const canonical=`fixture-platform-${type.toLowerCase()}`;
+    let calls=0;
+    const f=await fixture(sub,{resolver:async()=>({device:identity,warranty:repairWarranty}),enricher:async()=>{calls++;return platformBridgeResult(key);}});
+    await f.setModels([{id:canonical,brandId:'lenovo',displayName:`Fixture local family ${type}`,modelCode:key,manufacturerProductKey:key,
+      cpuTim:'Fixture local verified CPU material',memorySlotsTotal:0}]);
+    const oldId=legacyModelId('lenovo',identity.modelCode);
+    seedLegacyComment(f.dataDir,'fixture-before-platform-bridge',oldId,'Fixture comment before automatic association');
+    const first=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+    assert.equal(first.model.id,canonical);
+    assert.equal(first.device.displayName,identity.displayName);
+    assert.equal(first.model.cpuTim,'Fixture local verified CPU material');
+    assert.equal(first.model.memorySlotsTotal,0);
+    assert.equal(first.model.ssdSlotsTotal,2);
+    assert.equal(first.warranty.endDate,repairWarranty.endDate);
+    const found=(await f.get(`/api/models?brandId=lenovo&q=${type}`)).body.models;
+    assert.equal(found.length,1);assert.equal(found[0].id,canonical);
+    assert.equal((await f.get(`/api/models/${oldId}`)).body.model.id,canonical);
+    assert.equal((await f.get(`/api/models/${canonical}/comments`)).body.comments.length,1);
+    assert.equal(storedRows(f.dataDir,'SELECT model_id FROM comments WHERE id=?','fixture-before-platform-bridge')[0].model_id,oldId);
+    await f.reopen();
+    const detail=(await f.get(`/api/models/${oldId}`)).body.model;
+    assert.equal(detail.id,canonical);assert.equal(detail.ssdSlotsTotal,2);
+    assert.equal((await f.get(`/api/models/${oldId}/comments`)).body.comments.length,1);
+    assert.equal(storedRows(f.dataDir,'SELECT canonical_id FROM model_enrichments')[0].canonical_id,canonical);
+    assert.equal(calls,2,'The separate generic platform identity may check its still-missing fields once; persisted exact identities are reused');
+  });
+});
+
+test('previously discovered model details can associate verified platform evidence and preserve comments without another serial lookup', async t=>{
+  let enabled=false,lookups=0;
+  const key='Fixture_Persisted_Platform';
+  const identity={displayName:'Fixture runtime public name',modelCode:'FX64000AAA',machineType:'FX64'};
+  const f=await fixture(t,{resolver:async()=>{lookups++;return {device:identity};},enricher:async()=>enabled?platformBridgeResult(key):{status:'not_found'}});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture local platform',modelCode:key,manufacturerProductKey:key}]);
+  const before=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body.model;
+  assert.notEqual(before.id,modelC);
+  const comment=(await f.post(`/api/models/${before.id}/comments`,{text:'Fixture existing runtime comment'})).body.comment;
+  enabled=true;storedRows(f.dataDir,"UPDATE model_enrichments SET retry_after='2000-01-01T00:00:00Z'");
+  const after=(await f.get(`/api/models/${before.id}`)).body.model;
+  assert.equal(after.id,modelC);assert.equal(after.memorySlotsTotal,2);assert.equal(lookups,1);
+  assert.deepEqual((await f.get(`/api/models/${modelC}/comments`)).body.comments,[comment]);
+  assert.equal(storedRows(f.dataDir,'SELECT model_id FROM comments WHERE id=?',comment.id)[0].model_id,before.id);
+  await f.reopen();
+  assert.equal((await f.get(`/api/models/${before.id}`)).body.model.id,modelC);
+  assert.equal(lookups,1);
+});
+
+test('platform associations reject incomplete evidence, ambiguous keys, SKU-only records and a conflicting machine type', async t=>{
+  for (const kind of ['product-only','wrong-spec-key','missing-source','duplicate-catalog','sku-catalog','other-type']) await t.test(kind,async sub=>{
+    const key='Fixture_Restricted_Platform',identity={displayName:'Fixture restricted OEM name',modelCode:'FX75000AAA',machineType:'FX75'};
+    const evidence=platformBridgeResult(key);
+    if(kind==='product-only') evidence.resources=evidence.resources.filter(resource=>resource.kind==='product');
+    if(kind==='wrong-spec-key') evidence.resources[1].url='https://psref.lenovo.com/product/Fixture_Different_Platform';
+    if(kind==='missing-source') evidence.sources[0].url='https://psref.lenovo.com/syspool/Sys/PDF/Fixture/Different/Different_Spec.PDF';
+    const catalog={id:modelC,brandId:'lenovo',displayName:'Fixture local platform',modelCode:key,manufacturerProductKey:key};
+    if(kind==='sku-catalog') catalog.manufacturerSku='FIXTURE-ANOTHER-SKU';
+    if(kind==='other-type') catalog.machineTypes=['FX76'];
+    const f=await fixture(sub,{resolver:async()=>({device:identity}),enricher:async()=>evidence});
+    await f.setModels(kind==='duplicate-catalog'?[catalog,{...catalog,id:'fixture-duplicate-platform'}]:[catalog]);
+    const response=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body.model;
+    assert.equal(response.id,legacyModelId('lenovo',identity.modelCode));
+  });
+});
+
+test('platform specification cache never spreads MT-specific thermal values to a generic catalog page', async t=>{
+  const key='Fixture_Shared_Specification',identity={displayName:'Fixture exact OEM name',modelCode:'FX86000AAA',machineType:'FX86'};
+  const f=await fixture(t,{resolver:async()=>({device:identity}),enricher:async({device})=>{
+    if(!device.machineType)return {status:'not_found'};
+    const result=platformBridgeResult(key);
+    result.fields.cpuTim='Fixture MT-specific factory paste';result.fields.gpuTim='Fixture MT-specific factory paste';
+    result.sources.push({title:'Fixture exact MT factory evidence',url:'https://download.lenovo.com/fixture-factory.pdf',scope:'Exact MT only.',evidenceLevel:'factory'});
+    return result;
+  }});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture generic platform',modelCode:key,manufacturerProductKey:key}]);
+  const serial=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body.model;
+  assert.equal(serial.id,modelC);assert.equal(serial.cpuTim,'Fixture MT-specific factory paste');
+  const detail=(await f.get(`/api/models/${modelC}`)).body.model;
+  assert.equal(detail.memorySlotsTotal,2);assert.equal(detail.ssdSlotsTotal,2);
+  assert.equal(detail.cpuTim,null);assert.equal(detail.gpuTim,null);
 });

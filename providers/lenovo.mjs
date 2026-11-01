@@ -168,7 +168,7 @@ export function createLenovoResolver({fetchImpl = globalThis.fetch, timeoutMs = 
     const displayName = text(machine.ProductModel) || text(machine.MachineName);
     if (!mtm && !displayName) return {status:'not_found', reasonCode:'oem_not_found'};
     // Lenovo defines the first four characters of an MTM as its machine type.
-    const machineType = mtm && /^[A-Z0-9]{7,10}$/i.test(mtm) ? mtm.slice(0,4).toUpperCase() : null;
+    const machineType = mtm && /^(?:[A-Z0-9]{4}|[A-Z0-9]{7,12})$/i.test(mtm) ? mtm.slice(0,4).toUpperCase() : null;
     const checkedAt = new Date().toISOString();
     const warranty = normalizeWarranty(warrantyResult.data, checkedAt);
     if (warrantyResult.error) warranty.reasonCode = warrantyResult.error;

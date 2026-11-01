@@ -124,7 +124,7 @@ function officialDocumentUrl(value) {
     const url = new URL(value);
     return url.protocol === 'https:' && !url.username && !url.password && (!url.port || url.port === '443') &&
       ['download.lenovo.com','psref.lenovo.com','psrefstuff.lenovo.com','support.lenovo.com','pcsupport.lenovo.com',
-        'newsupport.lenovo.com.cn','iknow.lenovo.com','iknow.lenovo.com.cn','support.hp.com','h10032.www1.hp.com',
+        'newsupport.lenovo.com.cn','iknow.lenovo.com','iknow.lenovo.com.cn','chinakb.lenovo.com.cn','support.hp.com','h10032.www1.hp.com',
         'h20195.www2.hp.com','kaas.hpcloud.hp.com','www8.hp.com','www.hp.com','dlcdnets.asus.com','dlcdnwebimgs.asus.com','www.asus.com','rog.asus.com',
         'dl.dell.com','downloads.dell.com','www.dell.com','global-download.acer.com','www.acer.com','download.msi.com','www.msi.com','storage-asset.msi.com'].includes(url.hostname.toLowerCase());
   } catch { return false; }
@@ -188,6 +188,50 @@ function exactCatalogMatch(identity, models) {
   if (codes.length) return codes.length === 1 ? codes[0] : null;
   const types = identity.machineType ? eligible.filter(model => model.machineTypes.includes(identity.machineType.toUpperCase())) : [];
   return types.length === 1 ? types[0] : null;
+}
+
+function specificationCatalogMatch(identity, models, hints, enrichment) {
+  // The official adapter emits this pair only after the PSREF document's body
+  // matches the resolved platform. A support marketing name alone is no bridge.
+  if (identity.brandId !== 'lenovo' || identity.manufacturerSku || !enrichment) return null;
+  const keys = new Set();
+  for (const product of enrichment.resources || []) {
+    if (product.kind !== 'product') continue;
+    let key;
+    try {
+      const url = new URL(product.url);
+      if (url.protocol !== 'https:' || url.hostname !== 'psref.lenovo.com' || url.search || url.hash) continue;
+      key = /^\/product\/([A-Za-z0-9_]+)\/?$/.exec(url.pathname)?.[1];
+    } catch { continue; }
+    if (!key) continue;
+    const expectedPath = new RegExp(`^/syspool/Sys/PDF/[A-Za-z0-9_]+/${key}/${key}_Spec\\.(?:html?|pdf)$`, 'i');
+    const specification = (enrichment.resources || []).find(resource => {
+      if (resource.kind !== 'specification') return false;
+      try { const url = new URL(resource.url); return url.protocol === 'https:' && url.hostname === 'psref.lenovo.com' && !url.search && expectedPath.test(url.pathname); }
+      catch { return false; }
+    });
+    if (specification && (enrichment.sources || []).some(source => source.evidenceLevel === 'official_specification' && source.url === specification.url)) keys.add(key.toUpperCase());
+  }
+  if (keys.size !== 1) return null;
+  const [key] = keys;
+  const matches = models.filter(model => model.brandId === 'lenovo' && !model.manufacturerSku &&
+    hints.get(model.id)?.manufacturerProductKey?.toUpperCase() === key &&
+    (!model.machineTypes.length || identity.machineType && model.machineTypes.includes(identity.machineType.toUpperCase())));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function configurationMemorySlots(model, configuration, identity) {
+  // Explicit device configuration can improve this response, but must never be
+  // stored as platform-wide repair metadata or sent to the public enrichers.
+  if (identity?.brandId !== 'lenovo' || validSlotCount(model.memorySlotsTotal) || !validSlotCount(configuration?.memorySlotsTotal)) return model;
+  try {
+    const url = new URL(configuration.sourceUrl);
+    if (url.origin !== 'https://newsupport.lenovo.com.cn' || url.pathname !== '/deviceDeploy.html' || url.search || url.hash) return model;
+  } catch { return model; }
+  return {...model,memorySlotsTotal:configuration.memorySlotsTotal,sources:[...model.sources,{
+    title:'联想官方内存插槽数量',url:configuration.sourceUrl,evidenceLevel:'official_specification',
+    scope:`官网配置明确字段：内存接口数量=${configuration.memorySlotsTotal}；机器型号 ${identity.modelCode}。仅用于当前设备显示，不由已装内存容量或条数推算，不写入通用型号资料。`
+  }]};
 }
 
 function publicConfiguration(value, serial) {
@@ -432,9 +476,11 @@ export async function createApp(options = {}) {
       const {brands, models:catalogModels} = cachedConfig;
       const staticIds = new Set(catalogModels.map(model => model.id));
       for (const identity of readIdentities.all()) {
-        const match = exactCatalogMatch(identity, catalogModels);
+        const enrichment = cachedEnrichment(identity);
+        const match = exactCatalogMatch(identity, catalogModels) || specificationCatalogMatch(identity,catalogModels,cachedConfig.hints,enrichment);
         const target = match?.id || identity.discoveredId;
         if (target !== identity.canonicalId) updateCanonical.run(target, new Date().toISOString(), identity.identityKey);
+        if (enrichment && enrichment.canonicalId !== target) associateEnrichment.run(target,enrichment.cacheKey);
       }
       const targets = new Map();
       for (const {aliasId,canonicalId} of readAliasTargets.all()) {
@@ -462,16 +508,35 @@ export async function createApp(options = {}) {
     if (!model || !includeEnrichment || !missingRepair(model).length) return model;
     // Only expose identity-specific cached data in a generic model page when
     // that exact SKU/full code still identifies this one canonical record.
-    const candidates = readModelEnrichments.all(model.id).filter(row => row.providerVersion === enrichmentVersion && row.brandId === model.brandId &&
+    const rows = readModelEnrichments.all(model.id).filter(row => row.providerVersion === enrichmentVersion && row.brandId === model.brandId);
+    const candidates = rows.filter(row =>
       ((row.manufacturerSku && model.manufacturerSku?.toUpperCase() === row.manufacturerSku.toUpperCase()) ||
        (!row.manufacturerSku && !model.manufacturerSku && model.modelCode?.toUpperCase() === row.modelCode.toUpperCase()) ||
        model.id === oemModelId(row.brandId,row.manufacturerSku || row.modelCode)));
-    if (candidates.length !== 1) return model;
-    const candidate = candidates[0];
-    const target = exactCatalogMatch(candidate,index.catalogModels)?.id || oemModelId(candidate.brandId,candidate.manufacturerSku || candidate.modelCode);
-    if (target !== model.id) return model;
-    try { return mergeRepairFields(model,JSON.parse(candidate.fieldsJson),JSON.parse(candidate.sourcesJson),JSON.parse(candidate.resourcesJson)); }
-    catch { return model; }
+    if (candidates.length === 1) {
+      const candidate = candidates[0];
+      const target = exactCatalogMatch(candidate,index.catalogModels)?.id || oemModelId(candidate.brandId,candidate.manufacturerSku || candidate.modelCode);
+      if (target === model.id) {
+        try { return mergeRepairFields(model,JSON.parse(candidate.fieldsJson),JSON.parse(candidate.sourcesJson),JSON.parse(candidate.resourcesJson)); }
+        catch { return model; }
+      }
+    }
+    const platform = rows.flatMap(row => {
+      try {
+        const entry = {fields:JSON.parse(row.fieldsJson),sources:JSON.parse(row.sourcesJson),resources:JSON.parse(row.resourcesJson)};
+        return specificationCatalogMatch(row,index.catalogModels,index.config.hints,entry)?.id === model.id ? [entry] : [];
+      } catch { return []; }
+    });
+    if (!platform.length) return model;
+    const fields = {};
+    // Only the agreed PSREF specification fields are platform-wide. Thermal
+    // values learned for one MT/SKU must not spread to sibling configurations.
+    for (const key of ['memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType']) {
+      const values = platform.map(entry => entry.fields[key]).filter(value => value !== undefined && value !== null);
+      if (values.length && new Set(values).size === 1) fields[key] = values[0];
+    }
+    return mergeRepairFields(model,fields,platform.flatMap(entry => entry.sources.filter(source => source.evidenceLevel === 'official_specification')),
+      platform.flatMap(entry => entry.resources));
   }
   function cachedEnrichment(identity) {
     const row = readEnrichment.get(enrichmentKey(identity));
@@ -527,6 +592,7 @@ export async function createApp(options = {}) {
         const retryAfter = complete ? null : new Date(Date.now() + (value?.status === 'unavailable' ? enrichmentFailureTTLms : enrichmentNegativeTTLms)).toISOString();
         saveEnrichment.run(cacheKey,identity.brandId,identity.modelCode,identity.manufacturerSku,identity.machineType,
           model.id,status,JSON.stringify(fields),JSON.stringify(sources),JSON.stringify(resources),enrichmentVersion,checkedAt,retryAfter);
+        metadataVersion++;
         return {fields,sources,resources};
       })();
       enrichmentInflight.set(cacheKey,pending);
@@ -534,7 +600,8 @@ export async function createApp(options = {}) {
     }
     try {
       const result = await pending;
-      return mergeRepairFields(model,result.fields,result.sources,result.resources);
+      const canonical = resolveModel(model.id,await config()) || model;
+      return mergeRepairFields(canonical,result.fields,result.sources,result.resources);
     } catch { return merged; }
   }
   function rememberIdentity(identity, canonicalId, productUrl) {
@@ -614,6 +681,7 @@ export async function createApp(options = {}) {
             if (!resolved.status || ['identified','matched'].includes(resolved.status)) verifiedIdentity = identity;
           }
           if (model && verifiedIdentity) model = await enrichModel(model,verifiedIdentity,serialNumber);
+          if (model && verifiedIdentity) model = configurationMemorySlots(model,publicConfiguration(device.configuration,serialNumber),verifiedIdentity);
           if (model) return json(res, 200, { status: 'matched', brandId, model,
             device: deviceName && modelCode ? { displayName: deviceName, modelCode, machineType, manufacturerSku,
               officialWarranty: publicOfficialWarranty(device.officialWarranty, serialNumber, brandId, manufacturerSku),
