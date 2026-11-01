@@ -82,6 +82,7 @@ test('Lenovo normalizes verified identity and keeps hardware expiry separate fro
   });
   assert.equal(configuration.cpu,'Synthetic Ryzen 5 CPU');
   assert.equal(configuration.gpu,'Synthetic discrete GPU');
+  assert.equal(configuration.gpuType,'discrete');
   assert.equal(configuration.memory,'16GB(8GB*2)，DDR4 3200MHz');
   assert.equal(configuration.storage,'M.2 2280 NVME 512GB固态硬盘');
   assert.equal(configuration.sourceUrl,'https://newsupport.lenovo.com.cn/deviceDeploy.html');
@@ -220,7 +221,7 @@ test('Lenovo factory configuration failure does not discard the verified identit
   assert.equal(result.device.modelCode,'82ZZ000AAA');
   assert.equal(result.warranty.status,'expired');
   assert.deepEqual(result.device.configuration,{
-    cpu:null,gpu:null,memory:null,storage:null,memorySlotsTotal:null,
+    cpu:null,gpu:null,gpuType:null,memory:null,storage:null,memorySlotsTotal:null,
     sourceUrl:'https://newsupport.lenovo.com.cn/deviceDeploy.html',
     checkedAt:result.warranty.checkedAt,reasonCode:'oem_access_required',
   });
@@ -232,7 +233,7 @@ test('Lenovo rejects configuration for another MTM while preserving independentl
   const result = await resolverWith({configuration})({serialNumber:syntheticSerial});
   assert.equal(result.device.modelCode,'82ZZ000AAA');
   assert.equal(result.device.configuration.reasonCode,'oem_configuration_mismatch');
-  for (const key of ['cpu','gpu','memory','storage']) assert.equal(result.device.configuration[key],null);
+  for (const key of ['cpu','gpu','gpuType','memory','storage']) assert.equal(result.device.configuration[key],null);
   assert.equal(result.warranty.endDate,'2023-01-14');
 });
 
@@ -243,9 +244,28 @@ test('Lenovo missing factory fields stay null and integrated GPU is used only wi
   configuration[1].data.find(row=>row.material_name === '111.硬盘').material_notes = 'N/A';
   const result = await resolverWith({configuration})({serialNumber:syntheticSerial});
   assert.equal(result.device.configuration.gpu,'Synthetic integrated GPU');
+  assert.equal(result.device.configuration.gpuType,'integrated');
   assert.equal(result.device.configuration.memory,null);
   assert.equal(result.device.configuration.storage,null);
   assert.equal(result.device.configuration.cpu,'Synthetic Ryzen 5 CPU');
+});
+
+test('Lenovo graphics classification requires valid verified OEM labels, with discrete values taking precedence', async ()=>{
+  const row = (label,notes) => ({material_code:syntheticMachine.MTM,material_name:label,material_notes:notes});
+  const cases = [
+    {rows:[],type:null,gpu:null},
+    {rows:[row('117.集成显卡','Synthetic arbitrary graphics name')],type:'integrated',gpu:'Synthetic arbitrary graphics name'},
+    {rows:[row('117.集成显卡','Synthetic integrated GPU'),row('118.独立显卡','Synthetic discrete GPU')],type:'discrete',gpu:'Synthetic discrete GPU'},
+    {rows:[row('117.集成显卡','未知'),row('118.独立显卡','无')],type:null,gpu:null},
+    {rows:[row('117.GPU','Synthetic integrated GPU')],type:null,gpu:null},
+    {rows:[row('118.独立显卡','Synthetic integrated-name GPU')],type:'discrete',gpu:'Synthetic integrated-name GPU'},
+    {rows:[row('117.集成显卡',syntheticSerial)],type:null,gpu:null},
+  ];
+  for (const {rows,type,gpu} of cases) {
+    const result = await resolverWith({configuration:[{type_name:'显卡',data:rows}]})({serialNumber:syntheticSerial});
+    assert.equal(result.device.configuration.gpuType,type);
+    assert.equal(result.device.configuration.gpu,gpu);
+  }
 });
 
 test('Lenovo memory slot count comes only from the explicit OEM 141 field, never capacity or installed module count', async ()=>{

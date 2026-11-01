@@ -34,7 +34,7 @@ function hardwareExtension(item) {
 }
 
 function normalizeConfiguration(data, mtm, serial, checkedAt) {
-  const result = {cpu:null, gpu:null, memory:null, storage:null, memorySlotsTotal:null, sourceUrl:CONFIGURATION_PAGE, checkedAt};
+  const result = {cpu:null, gpu:null, gpuType:null, memory:null, storage:null, memorySlotsTotal:null, sourceUrl:CONFIGURATION_PAGE, checkedAt};
   if (!Array.isArray(data)) return result;
   if (!mtm) return {...result, reasonCode:'oem_configuration_identity_missing'};
   const selected = [];
@@ -56,7 +56,12 @@ function normalizeConfiguration(data, mtm, serial, checkedAt) {
       .filter(value => value && !/^(?:N\/?A|无|暂无|未知|--?|未提供)$/i.test(value) && !value.toUpperCase().includes(serial)))];
   }
   result.cpu = values(['CPU型号']).join('；') || null;
-  result.gpu = values(['独立显卡']).join('；') || values(['集成显卡']).join('；') || null;
+  const discrete = values(['独立显卡']).join('；');
+  const integrated = values(['集成显卡']).join('；');
+  // Only verified OEM field labels establish graphics type. Hybrid systems
+  // retain their discrete GPU; never infer a type from names or missing fields.
+  result.gpu = discrete || integrated || null;
+  result.gpuType = discrete ? 'discrete' : integrated ? 'integrated' : null;
   // These are installed factory capacities, not maximum capacities or slot counts.
   result.memory = values(['标配内存']).join('；') || null;
   result.storage = values(['硬盘', '固态硬盘', '机械硬盘']).join('；') || null;

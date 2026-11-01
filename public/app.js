@@ -98,7 +98,9 @@
   }
   function mergePolledModel(previous, incoming) {
     const model = {...previous,...incoming,id:previous.id};
+    model.gpuType = explicitGpuType(previous.gpuType, incoming.gpuType);
     for (const key of ['cpuTim','gpuTim','memoryType','ssdType']) {
+      if (key === 'gpuTim' && model.gpuType === 'discrete' && (isIntegratedGpuMaterial(previous[key]) || typeof previous[key] === 'string' && previous[key].trim() === '无')) continue;
       if (typeof previous[key] === 'string' && previous[key].trim()) model[key] = previous[key];
     }
     for (const key of ['memorySlotsTotal','ssdSlotsTotal']) {
@@ -341,6 +343,21 @@
   function textValue(value) { return typeof value === 'string' && value.trim() ? value : '待确认'; }
   function shortValue(value) { return typeof value === 'string' && value.trim() ? value.split(/[（(；;]/, 1)[0].trim() || value.trim() : ''; }
   function shortMaterial(value) { return shortValue(value) || '待确认'; }
+  function explicitGpuType(...values) {
+    if (values.includes('discrete')) return 'discrete';
+    return values.includes('integrated') ? 'integrated' : null;
+  }
+  function isIntegratedGpuMaterial(value) {
+    return typeof value === 'string' && /^(?:集显|集成显卡|核显|无独显|integrated\s+(?:graphics|gpu)\b)/i.test(value.trim());
+  }
+  function gpuMaterialValue(model, configuration) {
+    const type = explicitGpuType(model.gpuType, configuration?.gpuType);
+    if (type === 'integrated') return '无';
+    const material = typeof model.gpuTim === 'string' ? model.gpuTim.trim() : null;
+    const integratedMaterial = isIntegratedGpuMaterial(material);
+    if (type === 'discrete') return integratedMaterial || material === '无' ? null : material;
+    return integratedMaterial ? '无' : material === '无' ? null : material;
+  }
   function renderMaterial(node, value) {
     node.textContent = shortMaterial(value).replace(/^官方维修参考[：:]\s*/, '');
   }
@@ -372,7 +389,7 @@
     ui.configuration.hidden = !configurationText;
     setLink(ui.configurationLink, state.matchMode !== 'catalog' && model.brandId === 'lenovo' ? officialUrl(model.brandId, null, 'configuration') : null);
     if (!preserveView) renderWarranty();
-    renderMaterial(ui.cpu, model.cpuTim); renderMaterial(ui.gpu, model.gpuTim);
+    renderMaterial(ui.cpu, model.cpuTim); renderMaterial(ui.gpu, gpuMaterialValue(model, configuration));
     ui.inverted.textContent = model.invertedMotherboard === true ? '是' : model.invertedMotherboard === false ? '否' : '待确认';
     ui.battery.textContent = connectorLabel(model.batteryConnector);
     ui.memory.textContent = slotValue(model.memorySlotsTotal ?? configuration?.memorySlotsTotal, model.memoryType); ui.ssd.textContent = slotValue(model.ssdSlotsTotal, model.ssdType);

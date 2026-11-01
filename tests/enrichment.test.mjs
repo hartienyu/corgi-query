@@ -115,3 +115,29 @@ test('official documents can enrich resources without inventing any specificatio
   const result=await enrich({missing:['manual']});
   assert.equal(result.status,'enriched');assert.deepEqual(result.fields,{});assert.equal(result.resources.length,1);
 });
+
+test('missing GPU classification uses public specifications without running thermal or device-specific searches',async()=>{
+  let calls=0;
+  const enrich=createRepairEnricher({specifications:async input=>{
+    calls++;assert.equal(input.device.machineType,'FX01');assert.ok(!JSON.stringify(input).includes('FIXTURE-PRIVATE-SERIAL'));
+    return {status:'enriched',fields:{gpuType:'integrated'}};
+  },thermal:async()=>{throw Error('Thermal should not run');},repairDocs:async()=>{throw Error('Known classification needs no repair fallback');}});
+  const result=await enrich({brandId:'lenovo',device:{machineType:'FX01',serialNumber:'FIXTURE-PRIVATE-SERIAL'},missing:['gpuType']});
+  assert.equal(calls,1);assert.equal(result.fields.gpuType,'integrated');assert.equal(result.fields.gpuTim,undefined);
+});
+
+test('GPU classification and missing material share one bounded repair-document fallback',async()=>{
+  let repairs=0,china=0;
+  const enrich=createRepairEnricher({thermal:async()=>({status:'not_found'}),specifications:async()=>({status:'not_found'}),
+    repairDocs:async()=>{repairs++;return {status:'enriched',fields:{gpuType:'integrated'}};},china:async()=>{china++;return {status:'not_found'};}});
+  const result=await enrich({brandId:'lenovo',missing:['gpuType','gpuTim']});
+  assert.equal(repairs,1);assert.equal(china,0);assert.equal(result.fields.gpuType,'integrated');
+});
+
+test('ambiguous graphics remain unknown and other brands never use Lenovo repair documents',async()=>{
+  let repairs=0;
+  const enrich=createRepairEnricher({specifications:async()=>({status:'not_found'}),repairDocs:async()=>{repairs++;return {status:'not_found'};}});
+  const lenovo=await enrich({brandId:'lenovo',missing:['gpuType']});
+  const other=await enrich({brandId:'hp',missing:['gpuType']});
+  assert.equal(repairs,1);assert.deepEqual(lenovo.fields,{});assert.deepEqual(other.fields,{});
+});

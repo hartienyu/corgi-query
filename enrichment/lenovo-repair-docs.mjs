@@ -3,7 +3,7 @@
 // list the exact machine type before any material-table information is accepted.
 import {extractPdfText} from './official-specs.mjs';
 
-export const PROVIDER_VERSION='lenovo-repair-docs-v1';
+export const PROVIDER_VERSION='lenovo-repair-docs-v2';
 export const INDEX_URL='https://pcsupport.lenovo.com/ca/en/products/laptops-and-netbooks/solutions/ht505031-parts-removal-and-replacement-videos-pcs-and-smart-devices';
 const HOSTS=new Set(['support.lenovo.com','pcsupport.lenovo.com','download.lenovo.com']);
 const clean=value=>String(value||'').replace(/<[^>]*>/g,' ').replace(/&amp;/gi,'&').replace(/&nbsp;|&#160;/gi,' ').replace(/&#39;|&apos;/gi,"'").replace(/&quot;/gi,'"').replace(/\s+/g,' ').trim();
@@ -53,13 +53,27 @@ export function parseRepairManual(text){
       const row=/^\s*(CPU|GPU|[a-z])\s{2,}([A-Za-z0-9][A-Za-z0-9 .+_/-]{1,70}?)\s{2,}(\d[^\r\n]{1,120})\s*$/i.exec(line);
       return row?[{area:row[1],material:clean(row[2]),quantity:clean(row[3])}]:[];
     });
-    if(rows.length)thermal.push({scope:clean(heading[1]),platform:clean(heading[1].split(',')[0]),rows,page:text.includes('\f')?text.slice(0,heading.index).split('\f').length:null});
+    // Retain an explicitly scoped table even when its material codes could not
+    // be parsed: dropping a DIS variant could misclassify a mixed platform UMA.
+    thermal.push({scope:clean(heading[1]),platform:clean(heading[1].split(',')[0]),rows,page:text.includes('\f')?text.slice(0,heading.index).split('\f').length:null});
   }
   return {models,thermal};
 }
 function matchManual(parsed,target){
   const models=parsed.models.filter(row=>target.machineType?row.machineTypes.includes(target.machineType):target.names.some(name=>normal(name)===normal(row.name)));
   return models.length===1?models[0]:null;
+}
+function scopedGraphicsType(tables){
+  const types=tables.map(table=>{
+    // The comma-delimited qualifier belongs to this exact platform's thermal
+    // table. Mentions in another model, area label, or paragraph are irrelevant.
+    const qualifiers=table.scope.split(',').slice(1).map(clean);
+    if(qualifiers.length!==1)return null;
+    if(/^UMA(?:\s+models?)?$/i.test(qualifiers[0]))return 'integrated';
+    if(/^DIS(?:\s+models?)?$/i.test(qualifiers[0]))return 'discrete';
+    return null;
+  });
+  return types.length&&types[0]&&types.every(type=>type===types[0])?types[0]:null;
 }
 async function responseBytes(response,maximum){
   if(Number(response.headers.get('content-length'))>maximum){await response.body?.cancel();throw Error('oversized_response');}
@@ -122,13 +136,14 @@ export function createLenovoRepairDocsEnricher({fetchImpl=globalThis.fetch,pdfTe
           const scope=`官方维修手册适用型号表：${found.name}，机器类型 ${found.machineTypes.join('/')}。${tables.length?'导热用料原文：'+tables.map(table=>table.scope+': '+table.rows.map(row=>row.area+'='+row.material).join(', ')).join('；')+'。未将区域字母自动映射为 CPU/GPU。':'未从相近型号继承硬件字段。'}`;
           const title=materialText?`联想官方维修手册 · 导热用料表：${materialText}`:'联想官方维修手册';
           const result={...base,status:'enriched',sources:[{title:'联想官方维修手册',url,scope,evidenceLevel:'official_specification'}],resources:[{title,url:tables[0]?.page?url+'#page='+tables[0].page:url,kind:'manual',scope}]};
+          const gpuType=scopedGraphicsType(tables);if(gpuType)result.fields.gpuType=gpuType;
           // Literal CPU/GPU area labels are safe; unlabelled a/b regions remain
           // in the linked table instead of being guessed from a picture.
           for(const role of ['CPU','GPU']){
             const values=tables.flatMap(table=>table.rows.filter(row=>row.area.toUpperCase()===role).map(row=>row.material));
             if(values.length&&tables.every(table=>table.rows.some(row=>row.area.toUpperCase()===role))&&new Set(values).size===1)result.fields[role==='CPU'?'cpuTim':'gpuTim']=values[0]+'（官方维修用料）';
           }
-          if(Object.keys(result.fields).length)result.sources.push({title:'联想官方导热用料表',url,scope,evidenceLevel:'official_repair_reference'});
+          if(result.fields.cpuTim||result.fields.gpuTim)result.sources.push({title:'联想官方导热用料表',url,scope,evidenceLevel:'official_repair_reference'});
           try{onPartial?.(result);}catch{}return result;
         }
       }

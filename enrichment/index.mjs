@@ -4,8 +4,8 @@ import { enrichOfficialManuals, PROVIDER_VERSION as MANUALS_VERSION } from './of
 import { enrichLenovoCn, PROVIDER_VERSION as CN_VERSION } from './lenovo-cn.mjs';
 import { enrichLenovoRepairDocs, PROVIDER_VERSION as REPAIR_VERSION } from './lenovo-repair-docs.mjs';
 
-export const ENRICHMENT_VERSION = `repair-enrichment-v4:${THERMAL_VERSION}:${SPECS_VERSION}:${MANUALS_VERSION}:${CN_VERSION}:${REPAIR_VERSION}`;
-const targets = ['cpuTim','gpuTim','memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType','manual','specification'];
+export const ENRICHMENT_VERSION = `repair-enrichment-v5:${THERMAL_VERSION}:${SPECS_VERSION}:${MANUALS_VERSION}:${CN_VERSION}:${REPAIR_VERSION}`;
+const targets = ['cpuTim','gpuTim','gpuType','memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType','manual','specification'];
 
 export function createRepairEnricher({thermal = enrichLenovoThermal, specifications = enrichOfficialSpecs, manuals = enrichOfficialManuals, china = enrichLenovoCn, repairDocs = enrichLenovoRepairDocs} = {}) {
   return async function enrich({brandId,device = {},model = {},missing = targets,signal,onPartial} = {}) {
@@ -47,13 +47,19 @@ export function createRepairEnricher({thermal = enrichLenovoThermal, specificati
       }
       return chinaPending;
     }
+    let repairPending;
+    function repairFallback() {
+      if(brandId!=='lenovo'||signal?.aborted)return Promise.resolve(null);
+      if(!repairPending)repairPending=run(repairDocs);
+      return repairPending;
+    }
     const pending=[];
     if (requested.has('cpuTim') || requested.has('gpuTim')) pending.push((async()=>{
       await run(thermal);
       const fields={...model,...snapshot().fields};
-      if(brandId==='lenovo'&&!signal?.aborted&&['cpuTim','gpuTim'].some(key=>requested.has(key)&&!fields[key]))await run(repairDocs);
+      if(['cpuTim','gpuTim'].some(key=>requested.has(key)&&!fields[key]&&!(key==='gpuTim'&&fields.gpuType==='integrated')))await repairFallback();
     })());
-    if (['memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType','specification'].some(key => requested.has(key))) pending.push((async()=>{
+    if (['gpuType','memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType','specification'].some(key => requested.has(key))) pending.push((async()=>{
       await run(specifications);
       // Existing manual links do not establish that their specification tables
       // have been read. A China-only platform can still supply missing facts.
@@ -61,7 +67,10 @@ export function createRepairEnricher({thermal = enrichLenovoThermal, specificati
       const noSpecification=![...(model.resources||[]),...snapshot().resources].some(item=>item.kind==='specification');
       const missingFact=['memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType'].some(key=>requested.has(key)&&
         (key.endsWith('Total')?!Number.isInteger(fields[key]):!fields[key]));
-      if(missingFact||requested.has('specification')&&noSpecification)await chinaFallback();
+      const fallbacks=[];
+      if(missingFact||requested.has('specification')&&noSpecification)fallbacks.push(chinaFallback());
+      if(requested.has('gpuType')&&!['integrated','discrete'].includes(fields.gpuType))fallbacks.push(repairFallback());
+      await Promise.all(fallbacks);
     })());
     if (requested.has('manual')) pending.push((async()=>{
       const result=await run(manuals);

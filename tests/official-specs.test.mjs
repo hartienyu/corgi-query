@@ -10,6 +10,36 @@ const html=value=>new Response(value,{headers:{'Content-Type':'text/html'}});
 const json=value=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
 const fixtureTree={code:1,data:{ProductClassificationList:[{ClassificationName:'Laptops',ProductLineList:[{ProductLine:'Fixture',ProductSeriesList:[{ProductList:[{ProductID:'100',ProductKey:'Fixture_Notebook_1',ProductName:'Fixture Notebook 1'}]}]}]}]}};
 const matrix=`<table id="TableThermalGrease"><tr><th>Product Name</th><th>MT</th><th>GPU/CPU Grease</th><th>Gel</th><th>Remark</th></tr><tr><td>Fixture Notebook 1</td><td>FX01</td><td>Standard</td><td>No</td><td></td></tr></table>`;
+const graphicsTable=(types,notes='')=>`<table><tr><td class="attr-header">Graphics</td><td class="attr-header">Type</td><td class="attr-header">Memory</td></tr>${types.map((type,index)=>`<tr><td>Fixture Graphics ${index+1}</td><td>${type}</td><td>Shared</td></tr>`).join('')}</table>${notes}`;
+
+test('PSREF graphics classification uses the labelled table column and requires all platform options to agree',()=>{
+  for(const [types,expected] of [[['Integrated'],'integrated'],[['Discrete','Discrete'],'discrete'],[['Integrated','Discrete'],undefined],[['Integrated','-'],undefined],[[],undefined]]) {
+    const result=parsePsrefSpecificationHtml(page('Fixture Notebook 1',{Graphics:graphicsTable(types)}));
+    assert.equal(result.fields.gpuType,expected,types.join('/'));
+  }
+  const notes='<p>Notes: Some operating systems use the discrete graphics driver.</p>';
+  assert.equal(parsePsrefSpecificationHtml(page('Fixture Notebook 1',{Graphics:graphicsTable(['Integrated'],notes)})).fields.gpuType,'integrated');
+  assert.equal(parsePsrefSpecificationHtml(page('Fixture Notebook 1',{Graphics:'Fixture Radeon Graphics. Supports discrete graphics drivers.'})).fields.gpuType,undefined);
+  assert.equal(parsePsrefSpecificationHtml(page('Fixture Notebook 1',{Processor:graphicsTable(['Integrated']),Graphics:'Fixture Graphics'})).fields.gpuType,undefined);
+});
+
+test('clearly labelled graphics types are supported without guessing from GPU or CPU names',()=>{
+  assert.equal(parsePsrefSpecificationHtml(page('Fixture Notebook 1',{GraphicsType:'Integrated'})).fields.gpuType,'integrated');
+  assert.equal(parsePsrefSpecificationHtml(page('Fixture Notebook 1',{GraphicsType:'Integrated',Graphics:graphicsTable(['Discrete'])})).fields.gpuType,undefined);
+  assert.equal(parseOfficialSpecsText('Fixture Notebook 1\nGraphics Type: Integrated\nMemory\n16GB').fields.gpuType,'integrated');
+  assert.equal(parseOfficialSpecsText('Fixture Notebook 1\nGraphics Type\nDiscrete\nMemory\n16GB').fields.gpuType,'discrete');
+  for(const content of ['Graphics\nIntel Iris Xe Graphics\nProcessor\nFixture CPU','Graphics Type: Integrated or Discrete','Graphics\nFixture Graphics\nNotes:\nGraphics Type: Discrete','Graphics\nFixture Graphics\nNotes: Example only.\nGraphics Type: Discrete']) {
+    assert.equal(parseOfficialSpecsText(content).fields.gpuType,undefined,content);
+  }
+});
+
+test('PDF graphics table keeps its labelled columns and excludes notes from the classification',()=>{
+  const document=types=>`Fixture Notebook 1\nGraphics\nGraphics                    Type             Memory\n${types.map((type,index)=>`Fixture Graphics ${index}          ${type}        Shared`).join('\n')}\nNotes:\nDiscrete graphics drivers are available.\nMemory Slots\nTwo SO-DIMM slots\n`;
+  assert.equal(parseOfficialSpecsText(document(['Integrated'])).fields.gpuType,'integrated');
+  assert.equal(parseOfficialSpecsText(document(['Discrete','Discrete'])).fields.gpuType,'discrete');
+  assert.equal(parseOfficialSpecsText(document(['Integrated','Discrete'])).fields.gpuType,undefined);
+  assert.equal(parseOfficialSpecsText(document(['-'])).fields.gpuType,undefined);
+});
 
 test('PSREF explicit connection counts retain supported SSD sizes and PCIe interface in the visible first segment',()=>{
   const result=parsePsrefSpecificationHtml(page('Fixture Notebook 1',complete));

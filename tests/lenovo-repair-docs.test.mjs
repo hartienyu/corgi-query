@@ -6,7 +6,7 @@ const wrap=body=>'window.cdnData = window.cdnData ||{};Object.assign(window.cdnD
 const index='<h4><a href="https://support.lenovo.com/us/en/solutions/ht111111">Fixture Book 14 Gen 6+ (FX01)</a></h4>';
 const docUrl='https://download.lenovo.com/consumer/mobiles_pub/fixture_hmm.pdf';
 const article='<h2>Fixture Book 14 Gen 6+</h2><a href="'+docUrl+'">Hardware Maintenance Manual (HMM)</a>';
-function hmm({mt='FX99',area='a',material='7958-SP',platform='Fixture Book 14 G6+ AHP'}={}){return `Hardware Maintenance Manual\nAbout this manual\nThis manual contains service and reference information for the following Lenovo products.\nModel name               Machine type (MT)\nFixture Book 14 G6+ AHP   ${mt}\nFixture Book 14 G6+ IMH   FX01\nImportant:\nFollow the instructions.\fType, quantity, and areas of thermal interface materials application on\nthe heat sink (${platform}, UMA)\nThe table and figure below provide information on the type and quantity of thermal interface materials.\n Area                     Type                    Quantity\n ${area}                        ${material}                 0.16 g, 20 mm x 14 mm x 0.2 mm\n\n28 Hardware Maintenance Manual\fFigure 3. Areas on the heat sink where thermal interface materials should be applied\n`;}
+function hmm({mt='FX99',area='a',material='7958-SP',platform='Fixture Book 14 G6+ AHP',graphics='UMA'}={}){return `Hardware Maintenance Manual\nAbout this manual\nThis manual contains service and reference information for the following Lenovo products.\nModel name               Machine type (MT)\nFixture Book 14 G6+ AHP   ${mt}\nFixture Book 14 G6+ IMH   FX01\nImportant:\nFollow the instructions.\fType, quantity, and areas of thermal interface materials application on\nthe heat sink (${platform}${graphics?', '+graphics:''})\nThe table and figure below provide information on the type and quantity of thermal interface materials.\n Area                     Type                    Quantity\n ${area}                        ${material}                 0.16 g, 20 mm x 14 mm x 0.2 mm\n\n28 Hardware Maintenance Manual\fFigure 3. Areas on the heat sink where thermal interface materials should be applied\n`;}
 const request={brandId:'lenovo',device:{machineType:'FX99',modelCode:'FX99000ABC',displayName:'Fixture Book 14 G6+ AHP'}};
 function setup({text=hmm(),indexBody=index,articleBody=article,pdfResponse=()=>new Response('%PDF-fixture')}={}){
   const calls=[];
@@ -38,7 +38,7 @@ test('manual applicability and scoped thermal table retain exact material codes 
 });
 test('nearby family candidate is accepted only after exact PDF machine-type verification',async()=>{
   const {enrich,calls}=setup();const result=await enrich(request);
-  assert.equal(result.status,'enriched');assert.deepEqual(result.fields,{});
+  assert.equal(result.status,'enriched');assert.deepEqual(result.fields,{gpuType:'integrated'});
   assert.match(result.resources[0].title,/7958-SP/);assert.equal(result.resources[0].url,docUrl+'#page=2');
   assert.match(result.sources[0].scope,/未将区域字母自动映射/);assert.equal(calls.length,5);
   await enrich(request);assert.equal(calls.length,5);
@@ -55,7 +55,7 @@ test('blank lines between material rows do not hide a second material or imply o
   const text=hmm().replace('0.2 mm\n\n28','0.2 mm\n\n b                        Different-Paste         0.10 g\n\n28');
   assert.equal(parseRepairManual(text).thermal[0].rows.length,2);
   const result=await setup({text}).enrich(request);
-  assert.equal(result.resources[0].title,'联想官方维修手册');assert.deepEqual(result.fields,{});
+  assert.equal(result.resources[0].title,'联想官方维修手册');assert.deepEqual(result.fields,{gpuType:'integrated'});
 });
 test('text without page separators never fabricates a page-one material-table anchor',async()=>{
   const result=await setup({text:hmm().replace(/\f/g,'\n')}).enrich(request);
@@ -65,6 +65,31 @@ test('CPU or GPU fields require literal chip labels and carry a repair-use sourc
   const result=await setup({text:hmm({area:'CPU',material:'Fixture-Paste'})}).enrich(request);
   assert.equal(result.fields.cpuTim,'Fixture-Paste（官方维修用料）');assert.equal(result.fields.gpuTim,undefined);
   assert.ok(result.sources.some(item=>item.evidenceLevel==='official_repair_reference'));
+});
+
+test('exact matched platform scopes classify UMA or DIS only when every thermal table agrees',async()=>{
+  const thermal=text=>text.slice(text.indexOf('Type, quantity,'));
+  for(const [graphics,expected] of [['UMA','integrated'],['DIS','discrete'],['UMA models','integrated'],['',''],['UMA / DIS',''],['UMA, selected models','']]) {
+    const result=await setup({text:hmm({graphics})}).enrich(request);
+    assert.equal(result.fields.gpuType,expected||undefined,graphics);
+    assert.ok(!result.sources.some(item=>item.evidenceLevel==='official_repair_reference'));
+  }
+  const same=await setup({text:hmm()+thermal(hmm())}).enrich(request);
+  assert.equal(same.fields.gpuType,'integrated');
+  const mixed=await setup({text:hmm()+thermal(hmm({graphics:'DIS'}))}).enrich(request);
+  assert.equal(mixed.fields.gpuType,undefined);
+  const incomplete=await setup({text:hmm()+thermal(hmm({graphics:''}))}).enrich(request);
+  assert.equal(incomplete.fields.gpuType,undefined);
+  const unparsedVariant=thermal(hmm({graphics:'DIS'})).replace('7958-SP','不支持的材料格式');
+  assert.equal(parseRepairManual(hmm()+unparsedVariant).thermal[1].rows.length,0);
+  assert.equal((await setup({text:hmm()+unparsedVariant}).enrich(request)).fields.gpuType,undefined);
+});
+
+test('a different platform or a paragraph mentioning graphics variants cannot classify the matched model',async()=>{
+  const thermal=text=>text.slice(text.indexOf('Type, quantity,'));
+  const text=hmm()+thermal(hmm({platform:'Fixture Book 14 G6+ IMH',graphics:'DIS'}))+'\nNotes: DIS graphics models are described in another section.';
+  assert.equal((await setup({text}).enrich(request)).fields.gpuType,'integrated');
+  assert.equal((await setup({text:hmm({graphics:''})+'\nNotes: UMA graphics.'}).enrich(request)).fields.gpuType,undefined);
 });
 test('unsupported brands, conflicts and aborts make no request',async()=>{
   const {enrich,calls}=setup();

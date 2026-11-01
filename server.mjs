@@ -44,6 +44,21 @@ function safeUrl(value) {
 
 function cleanText(value, maximum = 500) { return typeof value === 'string' ? value.slice(0, maximum) : null; }
 
+const gpuType = value => ['integrated','discrete'].includes(value) ? value : null;
+function integratedGpuMaterial(value) {
+  // Compatibility for explicit catalog statements, never GPU-name heuristics
+  // or a bare "无" that could mean the thermal information is simply absent.
+  return typeof value === 'string' && /^(?:(?:集显|集成显卡|核显|无独显)(?:[，,；;：:\s（(]|$)|integrated(?:\s+(?:graphics|gpu))?(?:[\s,;:(]|$))/i.test(value.trim());
+}
+function graphicsProjection(model, configuration = null) {
+  const modelType = gpuType(model.gpuType) || (integratedGpuMaterial(model.gpuTim) ? 'integrated' : null);
+  const deviceType = gpuType(configuration?.gpuType);
+  const type = modelType === 'discrete' || deviceType === 'discrete' ? 'discrete' : modelType || deviceType;
+  const material = type === 'integrated' ? '无' : type === 'discrete' &&
+    (integratedGpuMaterial(model.gpuTim) || model.gpuTim?.trim() === '无') ? null : model.gpuTim;
+  return {...model,gpuType:type,gpuTim:material};
+}
+
 function publicModel(value, brands) {
   if (!value || !modelIdPattern.test(value.id || '') || !brands.some(b => b.id === value.brandId)) return null;
   const slots = v => Number.isInteger(v) && v >= 0 && v <= 16 ? v : null;
@@ -62,14 +77,14 @@ function publicModel(value, brands) {
     imageUrl: safeUrl(value.batteryConnector.imageUrl),
     animationUrl: safeUrl(value.batteryConnector.animationUrl)
   } : null;
-  return {
+  return graphicsProjection({
     id: value.id, brandId: value.brandId,
     displayName: cleanText(value.displayName, 180) || value.id,
     modelCode: cleanText(value.modelCode, 100), year: Number.isInteger(value.year) ? value.year : null,
     manufacturerSku: cleanText(value.manufacturerSku, 40),
     configurationScope: cleanText(value.configurationScope, 600),
     machineTypes: Array.isArray(value.machineTypes) ? value.machineTypes.filter(v => typeof v === 'string' && /^[A-Z0-9-]{2,40}$/i.test(v)).map(v => v.toUpperCase()).slice(0, 30) : [],
-    cpuTim: cleanText(value.cpuTim, 180), gpuTim: cleanText(value.gpuTim, 180),
+    cpuTim: cleanText(value.cpuTim, 180), gpuTim: cleanText(value.gpuTim, 180), gpuType: gpuType(value.gpuType),
     invertedMotherboard: typeof value.invertedMotherboard === 'boolean' ? value.invertedMotherboard : null,
     batteryConnector: connector,
     memorySlotsTotal: slots(value.memorySlotsTotal), ssdSlotsTotal: slots(value.ssdSlotsTotal),
@@ -77,7 +92,7 @@ function publicModel(value, brands) {
     warrantyUrl: safeUrl(value.warrantyUrl) || brands.find(b => b.id === value.brandId)?.warrantyUrl || null,
     sources: links(value.sources), resources: links(value.resources), images,
     verificationStatus: ['verified', 'reference', 'unverified', 'conflict'].includes(value.verificationStatus) ? value.verificationStatus : 'unverified'
-  };
+  });
 }
 
 function providerText(value, serial, maximum = 180) {
@@ -115,7 +130,8 @@ const repairSlotFields = ['memorySlotsTotal','ssdSlotsTotal'];
 const validSlotCount = value => Number.isInteger(value) && value >= 0 && value <= 16;
 function missingRepair(model) {
   const resources = model.resources || [];
-  return [...repairTextFields.filter(key => !hasMaterial(model[key])), ...repairSlotFields.filter(key => !validSlotCount(model[key])),
+  return [...repairTextFields.filter(key => !(key === 'gpuTim' && model.gpuType === 'integrated') && !hasMaterial(model[key])),
+    ...(!gpuType(model.gpuType) ? ['gpuType'] : []), ...repairSlotFields.filter(key => !validSlotCount(model[key])),
     ...(!resources.some(item => ['manual','manuals'].includes(item.kind)) ? ['manual'] : []),
     ...(!resources.some(item => item.kind === 'specification') ? ['specification'] : [])];
 }
@@ -130,8 +146,10 @@ function officialDocumentUrl(value) {
   } catch { return false; }
 }
 function mergeRepairFields(model, fields = {}, sources = [], resources = []) {
-  const added = Object.fromEntries([...repairTextFields.filter(key => !hasMaterial(model[key]) && hasMaterial(fields[key])),
+  model = graphicsProjection(model);
+  const added = Object.fromEntries([...repairTextFields.filter(key => !(key === 'gpuTim' && model.gpuType === 'integrated') && !hasMaterial(model[key]) && hasMaterial(fields[key])),
     ...repairSlotFields.filter(key => !validSlotCount(model[key]) && validSlotCount(fields[key]))].map(key => [key,fields[key]]));
+  if (!gpuType(model.gpuType) && gpuType(fields.gpuType)) added.gpuType = fields.gpuType;
   if (!Object.keys(added).length && !resources.length) return model;
   const seen = new Set();
   const combined = [...model.sources,...sources].filter(source => {
@@ -144,7 +162,7 @@ function mergeRepairFields(model, fields = {}, sources = [], resources = []) {
     if (resourceUrls.has(resource.url)) return false;
     resourceUrls.add(resource.url); return true;
   }).slice(0,40);
-  return {...model,...added,sources:combined,resources:combinedResources};
+  return graphicsProjection({...model,...added,sources:combined,resources:combinedResources});
 }
 
 function safeEnrichment(value, serial) {
@@ -162,6 +180,7 @@ function safeEnrichment(value, serial) {
     if (hasMaterial(text) && (sources.some(source => source.evidenceLevel === 'factory') || /维修参考|维修用料/.test(text))) fields[key] = text;
   }
   if (sources.some(source => source.evidenceLevel === 'official_specification')) {
+    if (gpuType(value?.fields?.gpuType)) fields.gpuType = value.fields.gpuType;
     for (const key of repairSlotFields) if (validSlotCount(value?.fields?.[key])) fields[key] = value.fields[key];
     for (const [key,maximum] of [['memoryType',180],['ssdType',240]]) {
       const text = providerText(value?.fields?.[key],serial,maximum);
@@ -238,6 +257,7 @@ function publicConfiguration(value, serial) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   return {
     cpu: providerText(value.cpu, serial, 240), gpu: providerText(value.gpu, serial, 240),
+    gpuType: gpuType(value.gpuType),
     memory: providerText(value.memory, serial, 240), storage: providerText(value.storage, serial, 500),
     memorySlotsTotal: Number.isInteger(value.memorySlotsTotal) && value.memorySlotsTotal >= 0 && value.memorySlotsTotal <= 16 ? value.memorySlotsTotal : null,
     sourceUrl: providerUrl(value.sourceUrl, serial), checkedAt: new Date().toISOString()
@@ -534,7 +554,7 @@ export async function createApp(options = {}) {
     const fields = {};
     // Only the agreed PSREF specification fields are platform-wide. Thermal
     // values learned for one MT/SKU must not spread to sibling configurations.
-    for (const key of ['memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType']) {
+    for (const key of ['gpuType','memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType']) {
       const values = platform.map(entry => entry.fields[key]).filter(value => value !== undefined && value !== null);
       if (values.length && new Set(values).size === 1) fields[key] = values[0];
     }
@@ -705,7 +725,10 @@ export async function createApp(options = {}) {
             if (!resolved.status || ['identified','matched'].includes(resolved.status)) verifiedIdentity = identity;
           }
           if (model && verifiedIdentity) model = await enrichModel(model,verifiedIdentity,serialNumber);
-          if (model && verifiedIdentity) model = configurationMemorySlots(model,publicConfiguration(device.configuration,serialNumber),verifiedIdentity);
+          if (model && verifiedIdentity) {
+            const configuration = publicConfiguration(device.configuration,serialNumber);
+            model = graphicsProjection(configurationMemorySlots(model,configuration,verifiedIdentity),configuration);
+          }
           if (model) return json(res, 200, { status: 'matched', brandId, model,
             device: deviceName && modelCode ? { displayName: deviceName, modelCode, machineType, manufacturerSku,
               officialWarranty: publicOfficialWarranty(device.officialWarranty, serialNumber, brandId, manufacturerSku),

@@ -6,7 +6,7 @@ import path from 'node:path';
 import {parseThermalMatrix} from './lenovo-thermal.mjs';
 import {parseLenovoProductResolver} from './official-manuals.mjs';
 
-export const PROVIDER_VERSION = 'official-specs-v2';
+export const PROVIDER_VERSION = 'official-specs-v3';
 const TREE = 'https://psref.lenovo.com/api/ph/ProductCategoryTree';
 const MATRIX = 'https://seservice.lenovo.com/static_file/tape/tape.html';
 const HOSTS = {
@@ -95,8 +95,68 @@ function sizes(value) {
   return [...new Set([...String(value||'').matchAll(/\bM\.2\s+((?:22\d{2})(?:\s*[/,]\s*22\d{2})*)/gi)].flatMap(match=>match[1].match(/22\d{2}/g)||[]))];
 }
 
+function explicitGraphicsType(value) {
+  const label=text(value).replace(/\s*\[\d+(?:[,\s]+\d+)*\]|\*+$/g,'').trim();
+  if(/^(?:integrated(?: graphics| GPU)?|集成显卡|核芯显卡)$/i.test(label)) return 'integrated';
+  if(/^(?:discrete(?: graphics| GPU)?|独立显卡)$/i.test(label)) return 'discrete';
+  return null;
+}
+
+function unanimousGraphicsType(values) {
+  const types=values.map(explicitGraphicsType);
+  return types.length&&types[0]&&types.every(type=>type===types[0])?types[0]:null;
+}
+
+function graphicsTableTypes(html) {
+  const values=[];
+  for(const table of String(html||'').matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)) {
+    const rows=[...table[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map(row=>
+      [...row[1].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)].map(cell=>plain(cell[1])));
+    const header=rows.findIndex(row=>row.some(cell=>/^Graphics(?: Model)?$/i.test(cell))&&row.some(cell=>/^(?:Graphics )?Type$/i.test(cell)));
+    if(header<0) continue;
+    const column=rows[header].findIndex(cell=>/^(?:Graphics )?Type$/i.test(cell));
+    // Read only the labelled Type cells. A GPU name or a note elsewhere in the
+    // section cannot establish the type; an unknown option blocks consensus.
+    values.push(...rows.slice(header+1).filter(row=>row.length).map(row=>row[column]||''));
+  }
+  return values;
+}
+
+function graphicsTextTypes(content) {
+  const lines=String(content||'').split(/\r?\n/);
+  const stop=/^(?:Notes?|Memory(?: Slots?| Type|,? standard| Support| Max| soldered)?|Max Memory|Storage(?: Slots?| Type| Support| options)?|Hard Drive|Removable Storage|Optical|Processor|Chipset|Camera|Audio|Display|Monitor Support|Dimensions|Power|Ports|Connectivity|Battery|Security|Operating System|Certifications|Design)\s*[:：]?$/i;
+  const isStop=line=>stop.test(line)||/^Notes?\s*[:：]/i.test(line);
+  const values=[];
+  let inGraphics=false,inNotes=false;
+  for(let index=0;index<lines.length;index++) {
+    const line=text(lines[index]).replace(/\[\d+(?:[,\s]+\d+)*\]|\*+$/g,'').trim();
+    if(/^Graphics\s*[:：]?$/i.test(line)) {inGraphics=true;inNotes=false;continue;}
+    if(isStop(line)) {inGraphics=false;inNotes=/^Notes?/i.test(line);continue;}
+    const label=/^Graphics Type\s*[:：]\s*(.+)$/i.exec(line);
+    if(!inNotes&&label) {values.push(label[1]);continue;}
+    if(!inNotes&&/^Graphics Type\s*[:：]?$/i.test(line)) {
+      values.push(text(lines[index+1]));index++;continue;
+    }
+    if(!inGraphics) continue;
+    const columns=lines[index].trim().split(/\s{2,}/).map(text);
+    const typeColumn=columns.findIndex(cell=>/^(?:Graphics )?Type$/i.test(cell));
+    if(typeColumn<0||!columns.some(cell=>/^Graphics(?: Model)?$/i.test(cell))) continue;
+    for(index++;index<lines.length;index++) {
+      const rowText=text(lines[index]);
+      if(!rowText) continue;
+      if(isStop(rowText)) {index--;break;}
+      const cells=lines[index].trim().split(/\s{2,}/).map(text);
+      if(/\bReference$|\s-\s+[A-Za-z]+\s+\d{1,2}\s+\d{4}\s+\d+\s+of\s+\d+$/i.test(rowText)) continue;
+      values.push(cells[typeColumn]||'');
+    }
+  }
+  return values;
+}
+
 function fieldsFromSections(sections) {
   const fields={};
+  const gpuType=unanimousGraphicsType(sections.graphicsTypes||[]);
+  if(gpuType) fields.gpuType=gpuType;
   const memorySlots=memoryCount(sections.memorySlots);
   if(memorySlots!==null) fields.memorySlotsTotal=memorySlots;
   if(sections.memoryType&&!conditional(sections.memoryType)) {
@@ -133,8 +193,11 @@ export function parsePsrefSpecificationHtml(html) {
   if(typeof html!=='string') throw new Error('invalid_specification');
   const title=plain(/<div\b[^>]*class=["'][^"']*\btitleProductName\b[^"']*["'][^>]*>([\s\S]*?)(?:<span\b|<\/div>)/i.exec(html)?.[1]);
   if(!title) throw new Error('invalid_specification');
-  const section=key=>plain(new RegExp(`id=["']l3_${key}["'][\\s\\S]*?<\\/h3>\\s*<div\\b[^>]*class=["'][^"']*\\bdivFeatureValue\\b[^"']*["'][^>]*>([\\s\\S]*?)<\\/div>`,'i').exec(html)?.[1]);
-  const sections={memorySlots:section('MemorySlots'),memoryType:section('MemoryType'),storageSlots:section('StorageSlot'),storageSupport:section('StorageSupport'),storageType:section('StorageType')};
+  const sectionHtml=key=>new RegExp(`id=["']l3_${key}["'][\\s\\S]*?<\\/h3>\\s*<div\\b[^>]*class=["'][^"']*\\bdivFeatureValue\\b[^"']*["'][^>]*>([\\s\\S]*?)<\\/div>`,'i').exec(html)?.[1]||'';
+  const section=key=>plain(sectionHtml(key));
+  const graphicsTypes=graphicsTableTypes(sectionHtml('Graphics'));
+  const labelledType=section('GraphicsType');if(labelledType) graphicsTypes.push(labelledType);
+  const sections={memorySlots:section('MemorySlots'),memoryType:section('MemoryType'),storageSlots:section('StorageSlot'),storageSupport:section('StorageSupport'),storageType:section('StorageType'),graphicsTypes};
   return {title,sections,fields:fieldsFromSections(sections)};
 }
 
@@ -160,7 +223,8 @@ export function parseOfficialSpecsText(content) {
     memoryType:plainSection(cleaned,/^Memory Type\s*[:：]?$/i),
     storageSlots:plainSection(cleaned,/^Storage Slots?\s*[:：]?$/i),
     storageSupport:plainSection(cleaned,/^Storage Support\s*[:：]?$/i),
-    storageType:plainSection(cleaned,/^Storage Type\s*[:：]?$/i)
+    storageType:plainSection(cleaned,/^Storage Type\s*[:：]?$/i),
+    graphicsTypes:graphicsTextTypes(cleaned)
   };
   if(!sections.memorySlots) {
     const memory=plainSection(cleaned,/^Memory(?:,? standard)?\s*[:：]?$/i);
@@ -340,7 +404,7 @@ export function createOfficialSpecsEnricher({fetchImpl=globalThis.fetch,pdfTextI
         result=parseOfficialSpecsText(readable);
       }
     }
-    const scope=`官方规格明确字段：Memory Slots=${result.sections.memorySlots||'未提供'}；Memory Type=${result.sections.memoryType||'未提供'}；Storage Slot=${result.sections.storageSlots||'未提供'}；Storage Support=${result.sections.storageSupport||'未提供'}。连接位数量只取明确插槽字段，不由已装条数、硬盘数或最大容量推算。`.slice(0,950);
+    const scope=`官方规格明确字段：Memory Slots=${result.sections.memorySlots||'未提供'}；Memory Type=${result.sections.memoryType||'未提供'}；Storage Slot=${result.sections.storageSlots||'未提供'}；Storage Support=${result.sections.storageSupport||'未提供'}；Graphics Type=${result.sections.graphicsTypes?.join(' / ')||'未提供'}。连接位数量只取明确插槽字段，不由已装条数、硬盘数或最大容量推算；显卡类型只取明确类型字段，平台选项不一致时不作判断。`.slice(0,950);
     const source={title:'官方内存与存储规格',url:response.url,scope,evidenceLevel:'official_specification'};
     const value={fields:result.fields,sources:[source],resources:[{title:'官方内存与存储规格',url:response.url,kind:'specification',scope}]};
     documents.set(url,{value,expected:[...expected],expires:now()+cacheTtlMs});

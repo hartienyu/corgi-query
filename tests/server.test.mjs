@@ -424,9 +424,10 @@ test('factory configuration is whitelisted, preserves explicit zero RAM slots an
   const response = await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
   assert.equal(response.body.status,'matched');
   const config = response.body.device.configuration;
-  assert.deepEqual(Object.keys(config).sort(),['cpu','gpu','memory','storage','memorySlotsTotal','sourceUrl','checkedAt'].sort());
+  assert.deepEqual(Object.keys(config).sort(),['cpu','gpu','gpuType','memory','storage','memorySlotsTotal','sourceUrl','checkedAt'].sort());
   assert.equal(config.cpu,null);
   assert.equal(config.gpu,'Fixture OEM GPU');
+  assert.equal(config.gpuType,null,'A GPU name alone never establishes whether it is integrated');
   assert.equal(config.memory,'16GB(8GB*2)');
   assert.equal(config.storage,'512GB M.2 SSD');
   assert.equal(config.memorySlotsTotal,0);
@@ -436,6 +437,53 @@ test('factory configuration is whitelisted, preserves explicit zero RAM slots an
   assert.equal(response.body.model.ssdSlotsTotal,null,'Storage capacity and generic interfaces cannot become M.2 slot count');
   assert.ok(!JSON.stringify(response.body).includes('FIXTURE-PRIVATE-TOKEN'));
   assertNoSerial(response.body);
+});
+
+test('catalog graphics types and explicit legacy markers project integrated materials without changing source records', async t=>{
+  const f=await fixture(t);
+  const cases=[
+    {id:'gpu-explicit-integrated',gpuType:'integrated',gpuTim:'Old combined CPU/GPU material',expectedType:'integrated',expectedTim:'无'},
+    {id:'gpu-legacy-integrated',gpuTim:'集显，与 CPU 共用导热界面',expectedType:'integrated',expectedTim:'无'},
+    {id:'gpu-legacy-english',gpuTim:'integrated graphics',expectedType:'integrated',expectedTim:'无'},
+    {id:'gpu-legacy-nuclear',gpuTim:'核显',expectedType:'integrated',expectedTim:'无'},
+    {id:'gpu-explicit-discrete',gpuType:'discrete',gpuTim:'集显，与 CPU 共用导热界面',expectedType:'discrete',expectedTim:null},
+    {id:'gpu-discrete-with-none',gpuType:'discrete',gpuTim:'无',expectedType:'discrete',expectedTim:null},
+    {id:'gpu-unknown',expectedType:null,expectedTim:null},
+    {id:'gpu-ambiguous',gpuTim:'集显或独显待确认',expectedType:null,expectedTim:'集显或独显待确认'},
+    {id:'gpu-name-only',gpuTim:'Synthetic graphics material',gpuType:'hybrid',expectedType:null,expectedTim:'Synthetic graphics material'},
+  ];
+  const models=cases.map(({expectedType,expectedTim,...item})=>({...item,brandId:'lenovo',displayName:item.id}));
+  await f.setModels(models);
+  for (const item of cases) {
+    const model=(await f.get(`/api/models/${item.id}`)).body.model;
+    assert.equal(model.gpuType,item.expectedType,item.id);
+    assert.equal(model.gpuTim,item.expectedTim,item.id);
+  }
+  assert.deepEqual(JSON.parse(await readFile(path.join(f.dataDir,'catalog.json'),'utf8')).models,models);
+});
+
+test('verified device graphics types improve only that response and explicit discrete classification wins conflicts', async t=>{
+  for (const {name,modelType,deviceType,material,expectedType,expectedTim} of [
+    {name:'integrated-device',deviceType:'integrated',material:'Fixture old combined thermal material',expectedType:'integrated',expectedTim:'无'},
+    {name:'unknown-device',deviceType:'unknown',expectedType:null,expectedTim:null},
+    {name:'local-discrete-wins',modelType:'discrete',deviceType:'integrated',material:'Fixture verified discrete thermal material',expectedType:'discrete',expectedTim:'Fixture verified discrete thermal material'},
+    {name:'device-discrete-wins',modelType:'integrated',deviceType:'discrete',expectedType:'discrete',expectedTim:null},
+  ]) await t.test(name,async sub=>{
+    const requests=[];
+    const f=await fixture(sub,{resolver:async()=>({device:{displayName:'Fixture classified graphics device',modelCode:'FXGPU000AA',configuration:{
+      gpu:'Fixture arbitrary OEM graphics name',gpuType:deviceType,sourceUrl:'https://newsupport.lenovo.com.cn/deviceDeploy.html'}}}),
+      enricher:async input=>{requests.push(input);return {status:'not_found'};}});
+    await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture graphics platform',modelCode:'FXGPU000AA',gpuType:modelType,gpuTim:material}]);
+    const response=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+    assert.equal(response.device.configuration.gpuType,['integrated','discrete'].includes(deviceType)?deviceType:null);
+    assert.equal(response.model.gpuType,expectedType);
+    assert.equal(response.model.gpuTim,expectedTim);
+    assert.ok(requests.every(input=>!JSON.stringify(input).includes('Fixture arbitrary OEM graphics name')));
+    const detail=(await f.get(`/api/models/${modelC}`)).body.model;
+    assert.equal(detail.gpuType,modelType || null,'Per-device graphics type must not become a general platform fact');
+    assert.ok(storedRows(f.dataDir,'SELECT fields_json FROM model_enrichments').every(row=>!Object.hasOwn(JSON.parse(row.fields_json),'gpuType')));
+    assertNoSerial(response);
+  });
 });
 
 test('explicit official Lenovo RAM slot counts improve only this device response, including zero, without leaking configuration to enrichers or persistence', async t=>{
@@ -850,12 +898,28 @@ function specificationResult(fields = {}, resources = officialSpecificationResou
   }]};
 }
 
+test('integrated catalog models skip GPU material enrichment and reject returned GPU grease in cached projections', async t=>{
+  const requests=[];
+  const f=await fixture(t,{resolver:async()=>({device:repairIdentity}),enricher:async input=>{requests.push(input);return repairResult();}});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture integrated platform',modelCode:repairIdentity.modelCode,gpuType:'integrated'}]);
+  const identified=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  assert.equal(identified.model.gpuType,'integrated');
+  assert.equal(identified.model.gpuTim,'无');
+  assert.ok(requests.length);
+  assert.ok(requests.every(input=>!input.missing.includes('gpuTim')));
+  const polled=(await f.get(`/api/models/${modelC}/enrichment?key=${identified.enrichment.key}`)).body;
+  assert.equal(polled.model.gpuTim,'无');
+  assert.equal(polled.model.gpuType,'integrated');
+  await f.reopen();
+  assert.equal((await f.get(`/api/models/${modelC}`)).body.model.gpuTim,'无');
+});
+
 test('complete local repair data skip enrichment while manufacturer warranty remains live', async t=>{
   let lookups=0,enrichments=0;
   const f=await fixture(t,{resolver:async()=>{lookups++;return {device:repairIdentity,warranty:repairWarranty};},
     enricher:async()=>{enrichments++;throw new Error('Must not request repair data');}});
   await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture local platform',modelCode:repairIdentity.modelCode,
-    cpuTim:'Local verified CPU material',gpuTim:'Local verified GPU material',verificationStatus:'verified',
+    cpuTim:'Local verified CPU material',gpuTim:'Local verified GPU material',gpuType:'discrete',verificationStatus:'verified',
     ...localSpecificationFields,resources:officialSpecificationResources()}]);
   for(let index=0;index<2;index++){
     const response=await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
@@ -872,7 +936,7 @@ test('missing materials fetch once and persist evidence across restart and model
   const requests=[];
   const f=await fixture(t,{resolver:async()=>{lookups++;return {device:repairIdentity,warranty:repairWarranty};},
     enricher:async request=>{requests.push(request);enrichments++;return repairResult();}});
-  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture exact platform',modelCode:repairIdentity.modelCode,cpuTim:null,gpuTim:null,
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture exact platform',modelCode:repairIdentity.modelCode,cpuTim:null,gpuTim:null,gpuType:'discrete',
     ...localSpecificationFields,resources:officialSpecificationResources()}]);
   const first=await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
   assert.equal(first.body.model.id,modelC);assert.match(first.body.model.cpuTim,/维修参考/);
@@ -894,6 +958,46 @@ test('missing materials fetch once and persist evidence across restart and model
   assert.equal(repeat.body.model.cpuTim,first.body.model.cpuTim);assert.equal(repeat.body.model.sources[0].scope,first.body.model.sources[0].scope);
   assert.equal(enrichments,1);assert.equal(lookups,2);
   assert.equal((await f.get(`/api/models/${modelC}/comments`)).body.comments.length,1);
+});
+
+test('graphics classification enrichment accepts only strict enums backed by official specifications and persists them without factory configuration', async t=>{
+  for (const {name,type,evidence,expected} of [
+    {name:'official-integrated',type:'integrated',evidence:'official_specification',expected:'integrated'},
+    {name:'official-discrete',type:'discrete',evidence:'official_specification',expected:'discrete'},
+    {name:'invalid-enum',type:'hybrid',evidence:'official_specification',expected:null},
+    {name:'factory-is-not-classification',type:'integrated',evidence:'factory',expected:null},
+    {name:'repair-is-not-classification',type:'integrated',evidence:'official_repair_reference',expected:null},
+  ]) await t.test(name,async sub=>{
+    const requests=[];
+    const f=await fixture(sub,{resolver:async()=>({device:repairIdentity}),enricher:async input=>{
+      requests.push(input);
+      const result=specificationResult({gpuType:type});
+      result.sources[0].evidenceLevel=evidence;
+      return result;
+    }});
+    const result=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+    assert.equal(result.model.gpuType,expected);
+    assert.equal(result.model.gpuTim,expected==='integrated'?'无':null);
+    assert.ok(requests[0].missing.includes('gpuType'),'Known GPU classification is an independent enrichment target');
+    const fields=JSON.parse(storedRows(f.dataDir,'SELECT fields_json FROM model_enrichments')[0].fields_json);
+    assert.equal(fields.gpuType,expected || undefined);
+    assert.ok(!Object.hasOwn(fields,'configuration'));
+    await f.reopen();
+    const detail=(await f.get(`/api/models/${result.model.id}`)).body.model;
+    assert.equal(detail.gpuType,expected);
+    assertNoSerial(result);
+  });
+});
+
+test('local explicit graphics classification wins conflicting official enrichment without guessing from thermal materials', async t=>{
+  const f=await fixture(t,{resolver:async()=>({device:repairIdentity}),enricher:async()=>specificationResult({gpuType:'integrated'})});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture explicit local discrete model',modelCode:repairIdentity.modelCode,
+    gpuType:'discrete',gpuTim:'Fixture local verified GPU material'}]);
+  const result=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body.model;
+  assert.equal(result.gpuType,'discrete');
+  assert.equal(result.gpuTim,'Fixture local verified GPU material');
+  await f.reopen();
+  assert.equal((await f.get(`/api/models/${modelC}`)).body.model.gpuType,'discrete');
 });
 
 test('enrichment fills only missing materials without overwriting existing local evidence', async t=>{
@@ -1168,6 +1272,27 @@ function platformBridgeResult(key, fields = {}) {
     resources:[{title:'Fixture verified specification',url,kind:'specification',scope:'Exact fixture platform body verified.'},
       {title:'Fixture official platform page',url:`https://psref.lenovo.com/product/${key}`,kind:'product',scope:'Exact fixture PSREF platform.'}]};
 }
+
+test('only agreed official platform graphics classifications can be shared with the generic catalog model', async t=>{
+  for (const types of [['integrated','integrated'],['integrated','discrete']]) await t.test(types.join('-'),async sub=>{
+    const key='Fixture_Graphics_Platform';
+    const identities=[{displayName:'Fixture graphics device alpha',modelCode:'FXGA000AAA',machineType:'FXGA'},
+      {displayName:'Fixture graphics device beta',modelCode:'FXGB000AAA',machineType:'FXGB'}];
+    let selected=0;
+    const f=await fixture(sub,{resolver:async()=>({device:identities[selected]}),enricher:async({device})=>{
+      if (!device.machineType) return {status:'not_found'};
+      const index=identities.findIndex(item=>item.machineType===device.machineType);
+      return platformBridgeResult(key,{gpuType:types[index]});
+    }});
+    await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture generic graphics platform',modelCode:key,manufacturerProductKey:key}]);
+    await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
+    selected=1;
+    await f.post('/api/identify',{serialNumber:registeredSerial,brandId:'lenovo'});
+    const detail=(await f.get(`/api/models/${modelC}`)).body.model;
+    assert.equal(detail.gpuType,types[0]===types[1]?'integrated':null);
+    assert.equal(detail.gpuTim,types[0]===types[1]?'无':null);
+  });
+});
 
 test('verified official platform evidence joins arbitrary MTs to local catalog records immediately with local fields winning', async t=>{
   for (const [type,key] of [['FX31','Fixture_Family_Alpha'],['FX42','Fixture_Family_Beta'],['FX53','Fixture_Family_Gamma']]) await t.test(type,async sub=>{
