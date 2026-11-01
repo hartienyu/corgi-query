@@ -50,7 +50,7 @@ function publicModel(value, brands) {
   const links = list => Array.isArray(list) ? list.slice(0, 20).flatMap(item => {
     const url = safeUrl(item?.url);
     return url ? [{ title: cleanText(item.title, 160) || '资料链接', url, kind: cleanText(item.kind, 40), timestamp: cleanText(item.timestamp, 40), reviewedAt: cleanText(item.reviewedAt, 40), scope: cleanText(item.scope, 500),
-      ...(['factory','official_repair_reference'].includes(item.evidenceLevel) ? {evidenceLevel:item.evidenceLevel} : {}) }] : [];
+      ...(['factory','official_repair_reference','official_specification'].includes(item.evidenceLevel) ? {evidenceLevel:item.evidenceLevel} : {}) }] : [];
   }) : [];
   const images = Array.isArray(value.images) ? value.images.slice(0, 12).flatMap(item => {
     const url = safeUrl(item?.url);
@@ -73,7 +73,7 @@ function publicModel(value, brands) {
     invertedMotherboard: typeof value.invertedMotherboard === 'boolean' ? value.invertedMotherboard : null,
     batteryConnector: connector,
     memorySlotsTotal: slots(value.memorySlotsTotal), ssdSlotsTotal: slots(value.ssdSlotsTotal),
-    memoryType: cleanText(value.memoryType, 100), ssdType: cleanText(value.ssdType, 100),
+    memoryType: cleanText(value.memoryType, 180), ssdType: cleanText(value.ssdType, 240),
     warrantyUrl: safeUrl(value.warrantyUrl) || brands.find(b => b.id === value.brandId)?.warrantyUrl || null,
     sources: links(value.sources), resources: links(value.resources), images,
     verificationStatus: ['verified', 'reference', 'unverified', 'conflict'].includes(value.verificationStatus) ? value.verificationStatus : 'unverified'
@@ -82,7 +82,7 @@ function publicModel(value, brands) {
 
 function providerText(value, serial, maximum = 180) {
   const text = cleanText(value, maximum);
-  return text && !text.toUpperCase().includes(serial) ? text : null;
+  return text && (!serial || !text.toUpperCase().includes(serial)) ? text : null;
 }
 
 function providerUrl(value, serial) {
@@ -90,7 +90,7 @@ function providerUrl(value, serial) {
   try {
     let decoded = url;
     for (let count = 0; decoded && count < 5; count++) {
-      if (decoded.toUpperCase().includes(serial)) return null;
+      if (serial && decoded.toUpperCase().includes(serial)) return null;
       const next = decodeURIComponent(decoded);
       if (next === decoded) return url;
       decoded = next;
@@ -110,23 +110,49 @@ function enrichmentKey(identity) {
 
 function hasMaterial(value) { return typeof value === 'string' && Boolean(value.trim()); }
 
-function mergeRepairFields(model, fields, sources) {
-  const added = Object.fromEntries(['cpuTim','gpuTim'].filter(key => !hasMaterial(model[key]) && hasMaterial(fields[key])).map(key => [key,fields[key]]));
-  if (!Object.keys(added).length) return model;
+const repairTextFields = ['cpuTim','gpuTim','memoryType','ssdType'];
+const repairSlotFields = ['memorySlotsTotal','ssdSlotsTotal'];
+const validSlotCount = value => Number.isInteger(value) && value >= 0 && value <= 16;
+function missingRepair(model) {
+  const resources = model.resources || [];
+  return [...repairTextFields.filter(key => !hasMaterial(model[key])), ...repairSlotFields.filter(key => !validSlotCount(model[key])),
+    ...(!resources.some(item => ['manual','manuals'].includes(item.kind)) ? ['manual'] : []),
+    ...(!resources.some(item => item.kind === 'specification') ? ['specification'] : [])];
+}
+function officialDocumentUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && (!url.port || url.port === '443') &&
+      ['download.lenovo.com','psref.lenovo.com','psrefstuff.lenovo.com','support.lenovo.com','pcsupport.lenovo.com',
+        'newsupport.lenovo.com.cn','iknow.lenovo.com','iknow.lenovo.com.cn','support.hp.com','h10032.www1.hp.com',
+        'h20195.www2.hp.com','kaas.hpcloud.hp.com','www8.hp.com','www.hp.com','dlcdnets.asus.com','dlcdnwebimgs.asus.com','www.asus.com','rog.asus.com',
+        'dl.dell.com','downloads.dell.com','www.dell.com','global-download.acer.com','www.acer.com','download.msi.com','www.msi.com','storage-asset.msi.com'].includes(url.hostname.toLowerCase());
+  } catch { return false; }
+}
+function mergeRepairFields(model, fields = {}, sources = [], resources = []) {
+  const added = Object.fromEntries([...repairTextFields.filter(key => !hasMaterial(model[key]) && hasMaterial(fields[key])),
+    ...repairSlotFields.filter(key => !validSlotCount(model[key]) && validSlotCount(fields[key]))].map(key => [key,fields[key]]));
+  if (!Object.keys(added).length && !resources.length) return model;
   const seen = new Set();
   const combined = [...model.sources,...sources].filter(source => {
     const key = JSON.stringify([source.url,source.scope,source.evidenceLevel]);
     if (seen.has(key)) return false;
     seen.add(key); return true;
   }).slice(0,40);
-  return {...model,...added,sources:combined};
+  const resourceUrls = new Set();
+  const combinedResources = [...model.resources,...resources].filter(resource => {
+    if (resourceUrls.has(resource.url)) return false;
+    resourceUrls.add(resource.url); return true;
+  }).slice(0,40);
+  return {...model,...added,sources:combined,resources:combinedResources};
 }
 
 function safeEnrichment(value, serial) {
   const sources = Array.isArray(value?.sources) ? value.sources.slice(0,20).flatMap(source => {
     const url = providerUrl(source?.url,serial);
     const scope = providerText(source?.scope,serial,1000);
-    if (!url || !scope || !['factory','official_repair_reference'].includes(source?.evidenceLevel)) return [];
+    if (!url || !scope || !['factory','official_repair_reference','official_specification'].includes(source?.evidenceLevel) ||
+        source.evidenceLevel === 'official_specification' && !officialDocumentUrl(url)) return [];
     return [{title:providerText(source.title,serial,160) || '维修资料来源',url,scope,evidenceLevel:source.evidenceLevel}];
   }) : [];
   const fields = {};
@@ -135,8 +161,21 @@ function safeEnrichment(value, serial) {
     // A repair recommendation must stay visibly distinct from factory TIM.
     if (hasMaterial(text) && (sources.some(source => source.evidenceLevel === 'factory') || /维修参考|维修用料/.test(text))) fields[key] = text;
   }
-  const status = Object.keys(fields).length ? 'enriched' : ['not_found','unsupported','unavailable'].includes(value?.status) ? value.status : 'not_found';
-  return {status,fields,sources:Object.keys(fields).length ? sources : []};
+  if (sources.some(source => source.evidenceLevel === 'official_specification')) {
+    for (const key of repairSlotFields) if (validSlotCount(value?.fields?.[key])) fields[key] = value.fields[key];
+    for (const [key,maximum] of [['memoryType',180],['ssdType',240]]) {
+      const text = providerText(value?.fields?.[key],serial,maximum);
+      if (text) fields[key] = text;
+    }
+  }
+  const resources = sources.length && Array.isArray(value?.resources) ? value.resources.slice(0,20).flatMap(item => {
+    const url = providerUrl(item?.url,serial), scope = providerText(item?.scope,serial,1000);
+    if (!url || !officialDocumentUrl(url) || !scope || !['manual','manuals','specification','product'].includes(item?.kind)) return [];
+    return [{title:providerText(item.title,serial,160) || '官方资料',url,kind:item.kind,scope}];
+  }) : [];
+  const enriched = Object.keys(fields).length || resources.length;
+  const status = enriched ? 'enriched' : ['not_found','unsupported','unavailable'].includes(value?.status) ? value.status : 'not_found';
+  return {status,fields,resources,sources:enriched ? sources : []};
 }
 
 function exactCatalogMatch(identity, models) {
@@ -268,6 +307,8 @@ export async function createApp(options = {}) {
     CREATE INDEX IF NOT EXISTS comment_revisions_comment ON comment_revisions(comment_id,recorded_at);`);
   const commentColumns = new Set(db.prepare('PRAGMA table_info(comments)').all().map(column => column.name));
   for (const column of ['updated_at','deleted_at']) if (!commentColumns.has(column)) db.exec(`ALTER TABLE comments ADD COLUMN ${column} TEXT`);
+  const enrichmentColumns = new Set(db.prepare('PRAGMA table_info(model_enrichments)').all().map(column => column.name));
+  if (!enrichmentColumns.has('resources_json')) db.exec("ALTER TABLE model_enrichments ADD COLUMN resources_json TEXT NOT NULL DEFAULT '[]'");
   await chmod(dbPath, 0o600).catch(() => {});
   const commentModelPredicate = `(model_id = ? OR model_id IN (
       SELECT aliases.alias_id FROM model_aliases aliases JOIN oem_identities identities ON identities.identity_key = aliases.identity_key
@@ -330,16 +371,16 @@ export async function createApp(options = {}) {
   const saveAlias = db.prepare('INSERT OR IGNORE INTO model_aliases(alias_id, identity_key) VALUES (?, ?)');
   const readEnrichment = db.prepare(`SELECT cache_key AS cacheKey,brand_id AS brandId,model_code AS modelCode,
     manufacturer_sku AS manufacturerSku,machine_type AS machineType,canonical_id AS canonicalId,status,
-    fields_json AS fieldsJson,sources_json AS sourcesJson,provider_version AS providerVersion,
+    fields_json AS fieldsJson,sources_json AS sourcesJson,resources_json AS resourcesJson,provider_version AS providerVersion,
     last_checked AS lastChecked,retry_after AS retryAfter FROM model_enrichments WHERE cache_key = ?`);
   const readModelEnrichments = db.prepare(`SELECT brand_id AS brandId,model_code AS modelCode,
-    manufacturer_sku AS manufacturerSku,machine_type AS machineType,fields_json AS fieldsJson,sources_json AS sourcesJson,
+    manufacturer_sku AS manufacturerSku,machine_type AS machineType,fields_json AS fieldsJson,sources_json AS sourcesJson,resources_json AS resourcesJson,
     provider_version AS providerVersion FROM model_enrichments WHERE canonical_id = ? AND status = 'enriched'`);
   const associateEnrichment = db.prepare('UPDATE model_enrichments SET canonical_id = ? WHERE cache_key = ?');
   const saveEnrichment = db.prepare(`INSERT INTO model_enrichments
-    (cache_key,brand_id,model_code,manufacturer_sku,machine_type,canonical_id,status,fields_json,sources_json,provider_version,last_checked,retry_after)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET
-    canonical_id=excluded.canonical_id,status=excluded.status,fields_json=excluded.fields_json,sources_json=excluded.sources_json,
+    (cache_key,brand_id,model_code,manufacturer_sku,machine_type,canonical_id,status,fields_json,sources_json,resources_json,provider_version,last_checked,retry_after)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET
+    canonical_id=excluded.canonical_id,status=excluded.status,fields_json=excluded.fields_json,sources_json=excluded.sources_json,resources_json=excluded.resources_json,
     provider_version=excluded.provider_version,last_checked=excluded.last_checked,retry_after=excluded.retry_after`);
   const configPaths = {
     catalog: options.catalogPath || process.env.CATALOG_PATH || path.join(dataDir, 'catalog.json'),
@@ -353,7 +394,7 @@ export async function createApp(options = {}) {
   resolver ||= identifyManufacturer;
   const enricher = options.enricher || enrichRepairModel;
   const enrichmentVersion = options.enrichmentVersion || ENRICHMENT_VERSION;
-  const enrichmentTimeoutMs = Math.max(1,Math.min(options.enrichmentTimeoutMs ?? 4500,4500));
+  const enrichmentTimeoutMs = Math.max(1,Math.min(options.enrichmentTimeoutMs ?? 8000,12000));
   const enrichmentNegativeTTLms = Math.max(1,options.enrichmentNegativeTTLms ?? 24 * 60 * 60 * 1000);
   const enrichmentFailureTTLms = Math.max(1,options.enrichmentFailureTTLms ?? 60 * 1000);
   const enrichmentInflight = new Map();
@@ -382,7 +423,10 @@ export async function createApp(options = {}) {
       const [overrides, catalog] = await Promise.all([jsonFile(configPaths.providers, {}), jsonFile(configPaths.catalog, { models: [] })]);
       const brands = defaults.map(brand => ({ ...brand, warrantyUrl: safeUrl(overrides.brands?.find(b => b.id === brand.id)?.warrantyUrl) }));
       const models = (Array.isArray(catalog.models) ? catalog.models : []).map(model => publicModel(model, brands)).filter(Boolean);
-      cachedConfig = { brands, models }; cachedSignature = signature;
+      const hints = new Map((Array.isArray(catalog.models) ? catalog.models : []).filter(item => item && typeof item.id === 'string').map(item => [item.id,
+        Object.fromEntries(['manufacturerProductId','manufacturerProductKey','productLine','hpSupportModelId','hpSupportSeriesId']
+          .map(key => [key,cleanText(typeof item[key] === 'number' ? String(item[key]) : item[key],160)]).filter(([,value]) => value))]));
+      cachedConfig = { brands, models, hints }; cachedSignature = signature;
     }
     if (!publicIndex || cachedMetadataVersion !== metadataVersion || publicIndex.config !== cachedConfig) {
       const {brands, models:catalogModels} = cachedConfig;
@@ -415,7 +459,7 @@ export async function createApp(options = {}) {
   }
   function resolveModel(id, index, includeEnrichment = true) {
     const model = index.catalogModels.some(model => model.id === id) ? index.byId.get(id) : index.byId.get(index.aliases.get(id) || id);
-    if (!model || !includeEnrichment || hasMaterial(model.cpuTim) && hasMaterial(model.gpuTim)) return model;
+    if (!model || !includeEnrichment || !missingRepair(model).length) return model;
     // Only expose identity-specific cached data in a generic model page when
     // that exact SKU/full code still identifies this one canonical record.
     const candidates = readModelEnrichments.all(model.id).filter(row => row.providerVersion === enrichmentVersion && row.brandId === model.brandId &&
@@ -426,38 +470,42 @@ export async function createApp(options = {}) {
     const candidate = candidates[0];
     const target = exactCatalogMatch(candidate,index.catalogModels)?.id || oemModelId(candidate.brandId,candidate.manufacturerSku || candidate.modelCode);
     if (target !== model.id) return model;
-    try { return mergeRepairFields(model,JSON.parse(candidate.fieldsJson),JSON.parse(candidate.sourcesJson)); }
+    try { return mergeRepairFields(model,JSON.parse(candidate.fieldsJson),JSON.parse(candidate.sourcesJson),JSON.parse(candidate.resourcesJson)); }
     catch { return model; }
   }
   function cachedEnrichment(identity) {
     const row = readEnrichment.get(enrichmentKey(identity));
     if (!row || row.providerVersion !== enrichmentVersion) return null;
     try {
-      const fields = JSON.parse(row.fieldsJson), sources = JSON.parse(row.sourcesJson);
-      return fields && typeof fields === 'object' && !Array.isArray(fields) && Array.isArray(sources) ? {...row,fields,sources} : null;
+      const fields = JSON.parse(row.fieldsJson), sources = JSON.parse(row.sourcesJson), resources = JSON.parse(row.resourcesJson);
+      return fields && typeof fields === 'object' && !Array.isArray(fields) && Array.isArray(sources) && Array.isArray(resources) ? {...row,fields,sources,resources} : null;
     }
     catch { return null; }
   }
   async function enrichModel(model, identity, serial) {
-    if (hasMaterial(model.cpuTim) && hasMaterial(model.gpuTim)) return model;
+    if (!missingRepair(model).length) return model;
     const cacheKey = enrichmentKey(identity);
     const cached = cachedEnrichment(identity);
     if (cached && cached.canonicalId !== model.id) associateEnrichment.run(model.id,cacheKey);
-    const merged = cached ? mergeRepairFields(model,cached.fields,cached.sources) : model;
-    if (hasMaterial(merged.cpuTim) && hasMaterial(merged.gpuTim) || cached && (!cached.retryAfter || Date.parse(cached.retryAfter) > Date.now())) return merged;
+    const merged = cached ? mergeRepairFields(model,cached.fields,cached.sources,cached.resources) : model;
+    if (!missingRepair(merged).length || cached && (!cached.retryAfter || Date.parse(cached.retryAfter) > Date.now())) return merged;
     let pending = enrichmentInflight.get(cacheKey);
     if (!pending) {
       pending = (async () => {
         const controller = new AbortController();
         let timeout;
         let value;
+        let partial = {};
         try {
           value = await Promise.race([
             Promise.resolve().then(() => enricher({brandId:identity.brandId,device:{modelCode:identity.modelCode,
-              manufacturerSku:identity.manufacturerSku,machineType:identity.machineType},signal:controller.signal})),
-            new Promise(resolve => { timeout = setTimeout(() => { controller.abort(); resolve({status:'unavailable'}); },enrichmentTimeoutMs); })
+              displayName:identity.displayName,manufacturerSku:identity.manufacturerSku,machineType:identity.machineType,
+              hpSupportModelId:identity.hpSupportModelId,hpSupportSeriesId:identity.hpSupportSeriesId},
+              model:{...merged,...cachedConfig?.hints?.get(model.id)},missing:missingRepair(merged),signal:controller.signal,
+              onPartial:result => { partial = result || {}; }})),
+            new Promise(resolve => { timeout = setTimeout(() => { controller.abort(); resolve({...partial,status:'unavailable'}); },enrichmentTimeoutMs); })
           ]);
-        } catch { value = {status:'unavailable'}; }
+        } catch { value = {...partial,status:'unavailable'}; }
         finally { clearTimeout(timeout); }
         const fresh = safeEnrichment(value,serial);
         const previous = cachedEnrichment(identity);
@@ -468,20 +516,25 @@ export async function createApp(options = {}) {
           if (sourceKeys.has(key)) return false;
           sourceKeys.add(key); return true;
         }).slice(0,20);
-        const status = Object.keys(fields).length ? 'enriched' : fresh.status;
+        const resourceUrls = new Set();
+        const resources = [...(previous?.resources || []),...fresh.resources].filter(item => {
+          if (resourceUrls.has(item.url)) return false;
+          resourceUrls.add(item.url); return true;
+        }).slice(0,20);
+        const status = Object.keys(fields).length || resources.length ? 'enriched' : fresh.status;
         const checkedAt = new Date().toISOString();
-        const complete = hasMaterial(fields.cpuTim) && hasMaterial(fields.gpuTim);
-        const retryAfter = complete ? null : new Date(Date.now() + (fresh.status === 'unavailable' ? enrichmentFailureTTLms : enrichmentNegativeTTLms)).toISOString();
+        const complete = !missingRepair(mergeRepairFields(model,fields,sources,resources)).length;
+        const retryAfter = complete ? null : new Date(Date.now() + (value?.status === 'unavailable' ? enrichmentFailureTTLms : enrichmentNegativeTTLms)).toISOString();
         saveEnrichment.run(cacheKey,identity.brandId,identity.modelCode,identity.manufacturerSku,identity.machineType,
-          model.id,status,JSON.stringify(fields),JSON.stringify(sources),enrichmentVersion,checkedAt,retryAfter);
-        return {fields,sources};
+          model.id,status,JSON.stringify(fields),JSON.stringify(sources),JSON.stringify(resources),enrichmentVersion,checkedAt,retryAfter);
+        return {fields,sources,resources};
       })();
       enrichmentInflight.set(cacheKey,pending);
       pending.finally(() => { if (enrichmentInflight.get(cacheKey) === pending) enrichmentInflight.delete(cacheKey); }).catch(() => {});
     }
     try {
       const result = await pending;
-      return mergeRepairFields(model,result.fields,result.sources);
+      return mergeRepairFields(model,result.fields,result.sources,result.resources);
     } catch { return merged; }
   }
   function rememberIdentity(identity, canonicalId, productUrl) {
@@ -552,10 +605,12 @@ export async function createApp(options = {}) {
           if (model?.brandId !== brandId) model = null;
           let verifiedIdentity = null;
           if (modelCode && deviceName) {
-            const identity = {brandId,displayName:deviceName,modelCode,manufacturerSku,machineType};
+            const identity = {brandId,displayName:deviceName,modelCode,manufacturerSku,machineType,
+              hpSupportModelId:providerText(device.hpSupportModelId,serialNumber,30),
+              hpSupportSeriesId:providerText(device.hpSupportSeriesId,serialNumber,30)};
             const catalogMatch = exactCatalogMatch(identity,index.catalogModels);
             const target = rememberIdentity(identity,catalogMatch?.id,providerUrl(device.productUrl,serialNumber));
-            model = resolveModel(target,await config(),false);
+            model = resolveModel(target,await config());
             if (!resolved.status || ['identified','matched'].includes(resolved.status)) verifiedIdentity = identity;
           }
           if (model && verifiedIdentity) model = await enrichModel(model,verifiedIdentity,serialNumber);
@@ -591,7 +646,7 @@ export async function createApp(options = {}) {
         }
         const route = pathname.match(/^\/api\/models\/([a-zA-Z0-9_-]+)(?:\/(comments)(?:\/([a-zA-Z0-9_-]{1,120})\/(edit|delete|restore))?)?$/);
         if (route) {
-          const model = resolveModel(route[1],index);
+          let model = resolveModel(route[1],index);
           if (!model) throw new PublicError(404, '型号资料暂未收录');
           if (route[4]) {
             if (req.method !== 'POST') throw new PublicError(405, '请使用 POST 提交');
@@ -599,7 +654,12 @@ export async function createApp(options = {}) {
             const comment = mutateComment(model.id,route[3],route[4],await readJson(req));
             return json(res,200,route[4] === 'delete' ? {deleted:true,comment} : {comment});
           }
-          if (!route[2] && req.method === 'GET') return json(res, 200, { model });
+          if (!route[2] && req.method === 'GET') {
+            const identity = {brandId:model.brandId,displayName:model.displayName,modelCode:model.modelCode || model.id,
+              manufacturerSku:model.manufacturerSku || null,machineType:model.machineTypes.length === 1 ? model.machineTypes[0] : null};
+            model = await enrichModel(model,identity,null);
+            return json(res, 200, { model });
+          }
           if (route[2] && req.method === 'GET') return json(res, 200, { comments: queryComments.all(model.id,model.id) });
           if (route[2] && req.method === 'POST') {
             limit(req, 'comment', 6);

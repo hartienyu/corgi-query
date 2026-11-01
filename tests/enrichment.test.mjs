@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createLenovoThermalEnricher,parseThermalMatrix} from '../enrichment/lenovo-thermal.mjs';
+import {createRepairEnricher} from '../enrichment/index.mjs';
 
 function page(rows) { return `<table id="TableThermalGrease"><tr><th>Product Name</th><th>MT</th><th>GPU/CPU Grease</th><th>Gel</th><th>Remark</th></tr>${rows.map(([name,type,material])=>`<tr><td>${name}</td><td>${type}</td><td>${material}</td><td>No</td><td></td></tr>`).join('')}</table>`; }
 const request = type => ({brandId:'lenovo',device:{modelCode:type+'000XYZ',machineType:type}});
@@ -40,4 +41,31 @@ test('an aborted caller cannot produce a result and the reusable matrix has a bo
   let clock=1,calls=0;const enrich=createLenovoThermalEnricher({cacheTtlMs:10,now:()=>clock,fetchImpl:async()=>{calls++;return response(page([['Fixture','FX01','Standard']]));}});
   const aborted=new AbortController();aborted.abort();assert.equal((await enrich({...request('FX01'),signal:aborted.signal})).status,'unavailable');assert.equal(calls,0);
   await enrich(request('FX01'));clock=20;await enrich(request('FX01'));assert.equal(calls,2);
+});
+
+test('combined enrichment requests only missing targets and passes public identity rather than a serial',async()=>{
+  const calls=[];
+  const enrich=createRepairEnricher({thermal:async()=>{throw Error('Thermal should be skipped');},
+    specifications:async input=>{calls.push(['spec',input]);return {status:'enriched',fields:{memorySlotsTotal:0,ssdSlotsTotal:2},sources:[]};},
+    manuals:async input=>{calls.push(['manual',input]);return {status:'enriched',resources:[{url:'https://download.lenovo.com/fixture-manual.pdf',kind:'manual'}],sources:[]};}});
+  const result=await enrich({brandId:'lenovo',device:{modelCode:'FX01000XYZ',machineType:'FX01',serialNumber:'FIXTURE-PRIVATE-SERIAL'},missing:['memorySlotsTotal','ssdSlotsTotal','manual']});
+  assert.deepEqual(calls.map(([name])=>name).sort(),['manual','spec']);
+  assert.equal(result.fields.memorySlotsTotal,0);assert.equal(result.fields.ssdSlotsTotal,2);assert.equal(result.resources.length,1);
+  assert.ok(!JSON.stringify(calls).includes('FIXTURE-PRIVATE-SERIAL'));
+});
+
+test('a failed document provider preserves completed thermal and specification results in partial callbacks',async()=>{
+  const partials=[];
+  const enrich=createRepairEnricher({thermal:async()=>({status:'enriched',fields:{cpuTim:'Fixture paste'},sources:[]}),
+    specifications:async()=>({status:'enriched',fields:{ssdSlotsTotal:2,ssdType:'M.2 2280 PCIe 4.0 x4'},resources:[],sources:[]}),
+    manuals:async()=>{throw Error('Official directory temporarily unavailable');}});
+  const result=await enrich({brandId:'lenovo',device:{},onPartial:value=>partials.push(value)});
+  assert.equal(result.status,'unavailable');assert.equal(result.fields.cpuTim,'Fixture paste');assert.equal(result.fields.ssdSlotsTotal,2);
+  assert.equal(partials.length,3);assert.equal(partials.at(-1).fields.ssdSlotsTotal,2);
+});
+
+test('official documents can enrich resources without inventing any specification fields',async()=>{
+  const enrich=createRepairEnricher({manuals:async()=>({status:'enriched',fields:{},resources:[{url:'https://support.hp.com/fixture-manuals',kind:'manuals'}],sources:[]})});
+  const result=await enrich({missing:['manual']});
+  assert.equal(result.status,'enriched');assert.deepEqual(result.fields,{});assert.equal(result.resources.length,1);
 });
