@@ -7,7 +7,7 @@
     picker: $('model-picker'), modelSearch: $('model-search'), pickerMessage: $('picker-message'), modelOptions: $('model-options'), catalogBack: $('catalog-back'),
     lookupHelp: $('lookup-help'), warrantySummary: $('warranty-summary'), warrantyDetails: $('warranty-details'), warrantyCoverages: $('warranty-coverages'),
     result: $('result-view'), modelTitle: $('model-title'), modelSubtitle: $('model-subtitle'), matchLabel: $('match-label'), warranty: $('warranty-link'),
-    configuration: $('device-configuration'), configurationLink: $('configuration-link'), slotNote: $('slot-note'), thermalNote: $('thermal-note'),
+    configuration: $('device-configuration'), configurationLink: $('configuration-link'), slotNote: $('slot-note'),
     cpu: $('cpu-tim'), gpu: $('gpu-tim'), inverted: $('inverted-motherboard'), battery: $('battery-connector'), memory: $('memory-slots'), ssd: $('ssd-slots'),
     connectorGroup: $('connector-group'), connectorHelp: $('connector-help'), connectorPopover: $('connector-popover'), connectorMedia: $('connector-media'), connectorCaption: $('connector-caption'),
     tabs: $('diagram-tabs'), diagramContent: $('diagram-content'), figure: $('diagram-figure'), image: $('diagram-image'), caption: $('diagram-caption'), diagramEmpty: $('diagram-empty'), diagramEmptyText: $('diagram-empty-text'),
@@ -268,10 +268,8 @@
   function textValue(value) { return typeof value === 'string' && value.trim() ? value : '待确认'; }
   function shortValue(value) { return typeof value === 'string' && value.trim() ? value.split(/[（(；;]/, 1)[0].trim() || value.trim() : ''; }
   function shortMaterial(value) { return shortValue(value) || '待确认'; }
-  function isRepairReference(value) { return typeof value === 'string' && /维修参考|维修用料/.test(value); }
   function renderMaterial(node, value) {
     node.textContent = shortMaterial(value).replace(/^官方维修参考[：:]\s*/, '');
-    if (isRepairReference(value)) node.append(element('small', 'material-reference', '维修参考'));
   }
   function slotValue(value, type) {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return '待确认';
@@ -301,9 +299,6 @@
     setLink(ui.configurationLink, state.matchMode !== 'catalog' && model.brandId === 'lenovo' ? officialUrl(model.brandId, null, 'configuration') : null);
     renderWarranty();
     renderMaterial(ui.cpu, model.cpuTim); renderMaterial(ui.gpu, model.gpuTim);
-    const referenceChips = [['CPU', model.cpuTim], ['GPU', model.gpuTim]].filter(([, value]) => isRepairReference(value)).map(([name]) => name);
-    ui.thermalNote.hidden = !referenceChips.length;
-    ui.thermalNote.textContent = referenceChips.length ? `${referenceChips.join('/')} 为官方维修用料参考；出厂用料未核实。` : '';
     ui.inverted.textContent = model.invertedMotherboard === true ? '是' : model.invertedMotherboard === false ? '否' : '待确认';
     ui.battery.textContent = connectorLabel(model.batteryConnector);
     ui.memory.textContent = slotValue(configuration?.memorySlotsTotal ?? model.memorySlotsTotal, model.memoryType); ui.ssd.textContent = slotValue(model.ssdSlotsTotal, model.ssdType);
@@ -340,6 +335,12 @@
     const batteryImage = modelImages().find(item => imageKind(item.kind) === 'battery');
     const animationUrl = safeUrl(object.animationUrl);
     const diagramUrl = safeUrl(object.imageUrl) || safeUrl(object.diagramUrl) || safeUrl(batteryImage?.url);
+    const label = connectorLabel(connector);
+    const hasLabel = !/^(待确认|未知|未确认|未核实|unknown)$/i.test(label.trim());
+    const hasConnector = Boolean(hasLabel || animationUrl || diagramUrl || object.description?.trim());
+    ui.connectorGroup.hidden = !hasConnector;
+    ui.connectorGroup.parentElement.classList.toggle('without-connector', !hasConnector);
+    ui.battery.textContent = hasLabel ? label : '查看资料';
     ui.connectorHelp.hidden = !animationUrl && !diagramUrl;
     if (animationUrl) {
       if (/\.(mp4|webm)(?:[?#]|$)/i.test(animationUrl)) { const video = element('video'); video.src = animationUrl; video.muted = true; video.loop = true; video.playsInline = true; video.preload = 'metadata'; video.controls = true; video.setAttribute('aria-label', '该型号电池接口操作资料'); ui.connectorMedia.append(video); }
