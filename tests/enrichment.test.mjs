@@ -58,10 +58,10 @@ test('a failed document provider preserves completed thermal and specification r
   const partials=[];
   const enrich=createRepairEnricher({thermal:async()=>({status:'enriched',fields:{cpuTim:'Fixture paste'},sources:[]}),
     specifications:async()=>({status:'enriched',fields:{ssdSlotsTotal:2,ssdType:'M.2 2280 PCIe 4.0 x4'},resources:[],sources:[]}),
-    manuals:async()=>{throw Error('Official directory temporarily unavailable');},china:async()=>({status:'not_found'}),repairDocs:async()=>({status:'not_found'})});
+    manuals:async()=>{throw Error('Official directory temporarily unavailable');},china:async()=>({status:'not_found'}),repairDocs:async()=>({status:'not_found'}),guides:async()=>({status:'not_found'})});
   const result=await enrich({brandId:'lenovo',device:{},onPartial:value=>partials.push(value)});
   assert.equal(result.status,'unavailable');assert.equal(result.fields.cpuTim,'Fixture paste');assert.equal(result.fields.ssdSlotsTotal,2);
-  assert.equal(partials.length,5);assert.equal(partials.at(-1).fields.ssdSlotsTotal,2);
+  assert.equal(partials.length,6);assert.equal(partials.at(-1).fields.ssdSlotsTotal,2);
 });
 
 test('China-only platforms fall back by public model identity while a known manual skips the China search',async()=>{
@@ -210,4 +210,25 @@ test('repair fallback receives newly discovered official manual links within the
     }});
   const result=await enrich({brandId:'lenovo',model:{resources:[existing]},device:{serialNumber:'FIXTURE-PRIVATE-SERIAL'},missing:['cpuTim','gpuTim','manual']});
   assert.equal(result.fields.cpuTim,'Fixture CPU paste');assert.equal(result.fields.gpuTim,'Fixture GPU paste');
+});
+
+test('community guide lookup is independent of existing official documents and receives only public identity',async()=>{
+  let calls=0;
+  const official={kind:'manual',url:'https://download.lenovo.com/fixture_hmm.pdf'};
+  const guide={kind:'guide',url:'https://www.ifixit.com/Guide/Fixture+Notebook+Disassembly/123456',title:'iFixit：Fixture Notebook Disassembly'};
+  const enrich=createRepairEnricher({thermal:async()=>{throw Error('No material target');},manuals:async()=>{throw Error('No official manual target');},guides:async input=>{
+    calls++;assert.equal(input.device.displayName,'Fixture Notebook 1');assert.ok(!JSON.stringify(input).includes('FIXTURE-PRIVATE-SERIAL'));
+    return {status:'enriched',fields:{},resources:[guide],sources:[{title:'iFixit community guide',url:guide.url,evidenceLevel:'community_guide',scope:'Exact fixture category'}]};
+  }});
+  const result=await enrich({brandId:'lenovo',device:{displayName:'Fixture Notebook 1',serialNumber:'FIXTURE-PRIVATE-SERIAL'},model:{resources:[official]},missing:['guide']});
+  assert.equal(calls,1);assert.deepEqual(result.fields,{});assert.equal(result.resources[0].kind,'guide');assert.equal(result.sources[0].evidenceLevel,'community_guide');
+  await enrich({brandId:'lenovo',missing:[]});assert.equal(calls,1);
+});
+
+test('unavailable community source cannot discard completed official materials or slot counts',async()=>{
+  const enrich=createRepairEnricher({guides:async()=>{throw Error('Temporary guide API failure');},
+    thermal:async()=>({status:'enriched',fields:{cpuTim:'Fixture paste（官方维修用料）',gpuTim:'Fixture paste（官方维修用料）'}}),
+    specifications:async()=>({status:'enriched',fields:{memorySlotsTotal:0,ssdSlotsTotal:2}})});
+  const result=await enrich({brandId:'lenovo',missing:['cpuTim','gpuTim','memorySlotsTotal','ssdSlotsTotal','guide']});
+  assert.equal(result.status,'unavailable');assert.match(result.fields.cpuTim,/Fixture paste/);assert.equal(result.fields.memorySlotsTotal,0);assert.equal(result.fields.ssdSlotsTotal,2);
 });

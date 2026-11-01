@@ -3,11 +3,12 @@ import { enrichOfficialSpecs, PROVIDER_VERSION as SPECS_VERSION } from './offici
 import { enrichOfficialManuals, PROVIDER_VERSION as MANUALS_VERSION } from './official-manuals.mjs';
 import { enrichLenovoCn, PROVIDER_VERSION as CN_VERSION } from './lenovo-cn.mjs';
 import { enrichLenovoRepairDocs, PROVIDER_VERSION as REPAIR_VERSION } from './lenovo-repair-docs.mjs';
+import { enrichIfixit, PROVIDER_VERSION as IFIXIT_VERSION } from './ifixit.mjs';
 
-export const ENRICHMENT_VERSION = `repair-enrichment-v6:${THERMAL_VERSION}:${SPECS_VERSION}:${MANUALS_VERSION}:${CN_VERSION}:${REPAIR_VERSION}`;
-const targets = ['cpuTim','gpuTim','gpuType','memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType','manual','specification'];
+export const ENRICHMENT_VERSION = `repair-enrichment-v7:${THERMAL_VERSION}:${SPECS_VERSION}:${MANUALS_VERSION}:${CN_VERSION}:${REPAIR_VERSION}:${IFIXIT_VERSION}`;
+const targets = ['cpuTim','gpuTim','gpuType','memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType','manual','specification','guide'];
 
-export function createRepairEnricher({thermal = enrichLenovoThermal, specifications = enrichOfficialSpecs, manuals = enrichOfficialManuals, china = enrichLenovoCn, repairDocs = enrichLenovoRepairDocs} = {}) {
+export function createRepairEnricher({thermal = enrichLenovoThermal, specifications = enrichOfficialSpecs, manuals = enrichOfficialManuals, china = enrichLenovoCn, repairDocs = enrichLenovoRepairDocs, guides = enrichIfixit} = {}) {
   return async function enrich({brandId,device = {},model = {},missing = targets,signal,onPartial} = {}) {
     const requested = new Set(missing);
     const input = {brandId,device:{displayName:device.displayName || null,modelCode:device.modelCode || null,
@@ -58,6 +59,9 @@ export function createRepairEnricher({thermal = enrichLenovoThermal, specificati
       return repairPending;
     }
     const pending=[];
+    // Community guide discovery runs independently and supplies external links,
+    // never factory materials, official manuals or device specifications.
+    if(requested.has('guide'))pending.push(run(guides));
     if (requested.has('cpuTim') || requested.has('gpuTim')) pending.push((async()=>{
       await run(thermal);
       const fields={...model,...snapshot().fields};

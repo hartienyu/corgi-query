@@ -898,6 +898,90 @@ function specificationResult(fields = {}, resources = officialSpecificationResou
   }]};
 }
 
+const fixtureGuideUrl='https://www.ifixit.com/Guide/Fixture+Notebook+Fan+Replacement/919191';
+function communityGuideResult(url=fixtureGuideUrl) {
+  const scope='Exact fixture platform guide. iFixit; author Fixture Contributor; CC BY-NC-SA 3.0. No guide steps or photos copied.';
+  return {status:'enriched',fields:{},resources:[{title:'iFixit：Fixture fan replacement',url,kind:'guide',scope}],
+    sources:[{title:'iFixit fixture guide',url,scope,evidenceLevel:'community_guide'}]};
+}
+
+test('community guide links persist with attribution but cannot authorize hardware or thermal facts or replace official documentation',async t=>{
+  const requests=[];
+  const f=await fixture(t,{resolver:async()=>({device:repairIdentity}),enricher:async input=>{
+    requests.push(input);assertNoSerial(input);
+    return {...communityGuideResult(),fields:{cpuTim:'Unverified paste（维修参考）',gpuTim:'Unverified GPU paste（维修用料）',
+      gpuType:'integrated',memorySlotsTotal:16,ssdSlotsTotal:16,memoryType:'Unverified memory',ssdType:'Unverified SSD'}};
+  }});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture guide platform',modelCode:repairIdentity.modelCode,machineTypes:['FXMT']}]);
+  const first=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  for(const key of ['cpuTim','gpuTim','gpuType','memorySlotsTotal','ssdSlotsTotal','memoryType','ssdType'])assert.equal(first.model[key],null,key);
+  assert.equal(first.model.resources.length,1);assert.equal(first.model.resources[0].kind,'guide');
+  assert.equal(first.model.sources[0].evidenceLevel,'community_guide');assert.match(first.model.sources[0].scope,/Fixture Contributor.*CC BY-NC-SA/);
+  assert.ok(requests[0].missing.includes('guide'));assertNoSerial(first);
+  const row=storedRows(f.dataDir,'SELECT fields_json,sources_json,resources_json,retry_after FROM model_enrichments')[0];
+  assert.equal(row.fields_json,'{}');assert.ok(row.retry_after);assert.equal(JSON.parse(row.resources_json)[0].url,fixtureGuideUrl);
+  await f.reopen();
+  const repeat=(await f.get(`/api/models/${modelC}`)).body;
+  assert.deepEqual(repeat.model.resources,first.model.resources);assert.equal(requests.length,1);
+  storedRows(f.dataDir,"UPDATE model_enrichments SET retry_after='2000-01-01T00:00:00Z'");
+  await f.get(`/api/models/${modelC}`);assert.equal(requests.length,2);
+  assert.ok(!requests[1].missing.includes('guide'));assert.ok(requests[1].missing.includes('manual'));assert.ok(requests[1].missing.includes('specification'));
+});
+
+test('community guide URLs require exact canonical guide paths and matching same-URL community evidence',async t=>{
+  const unsafe=[
+    'http://www.ifixit.com/Guide/Fixture/919191','https://www.ifixit.com:443/Guide/Fixture/919191',
+    'https://www.ifixit.com:8443/Guide/Fixture/919191','https://reader@www.ifixit.com/Guide/Fixture/919191',
+    'https://www.ifixit.com.evil.example/Guide/Fixture/919191','https://www.ifixit.com/Device/Fixture',
+    'https://www.ifixit.com/Answers/View/919191','https://www.ifixit.com/api/2.0/guides/919191',
+    'https://www.ifixit.com/Guide/Fixture/0','https://www.ifixit.com/Guide/Fixture/not-a-number',
+    'https://www.ifixit.com/Guide/Fixture%2FOther/919191','https://www.ifixit.com/Guide/Fixture%5COther/919191',
+    'https://www.ifixit.com/Guide/Fixture/919191?view=all','https://www.ifixit.com/Guide/Fixture/919191#step1',
+    `https://www.ifixit.com/Guide/${unknownSerial}/919191`
+  ];
+  for(const [number,url] of unsafe.entries())await t.test('unsafe-'+number,async sub=>{
+    const f=await fixture(sub,{resolver:async()=>({device:repairIdentity}),enricher:async()=>communityGuideResult(url)});
+    const result=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+    assert.deepEqual(result.model.resources,[]);assert.deepEqual(result.model.sources,[]);assertNoSerial(result);
+  });
+  for(const url of [fixtureGuideUrl,fixtureGuideUrl.replace('www.ifixit.com','ifixit.com')])await t.test('valid-'+new URL(url).hostname,async sub=>{
+    const f=await fixture(sub,{enricher:async()=>communityGuideResult(url)});
+    assert.equal((await f.get(`/api/models/${modelC}`)).body.model.resources[0].url,url);
+  });
+  for(const kind of ['other-guide-url','manual-kind','factory-source','official-repair-source','official-specification-source'])await t.test(kind,async sub=>{
+    const evidence=communityGuideResult();
+    if(kind==='other-guide-url')evidence.resources[0].url=fixtureGuideUrl.replace('919191','929292');
+    if(kind==='manual-kind')evidence.resources[0].kind='manual';
+    if(kind==='factory-source')evidence.sources[0].evidenceLevel='factory';
+    if(kind==='official-repair-source')evidence.sources[0].evidenceLevel='official_repair_reference';
+    if(kind==='official-specification-source')evidence.sources[0].evidenceLevel='official_specification';
+    evidence.fields.cpuTim='Unverified paste（维修参考）';
+    const f=await fixture(sub,{enricher:async()=>evidence});
+    const result=(await f.get(`/api/models/${modelC}`)).body.model;
+    assert.deepEqual(result.resources,[]);assert.equal(result.cpuTim,null);
+  });
+});
+
+test('background polling retains verified community guide links without device configuration or warranty changes',async t=>{
+  let release;const gate=new Promise(resolve=>release=resolve);
+  const f=await fixture(t,{enrichmentTimeoutMs:1000,enrichmentResponseWaitMs:5,
+    resolver:async()=>({device:repairIdentity,warranty:repairWarranty}),enricher:async({onPartial})=>{
+      onPartial(communityGuideResult());await gate;return communityGuideResult();
+    }});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture guide platform',modelCode:repairIdentity.modelCode}]);
+  const first=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  assert.equal(first.enrichment.pending,true);assert.equal(first.model.resources[0].url,fixtureGuideUrl);
+  assert.equal(first.warranty.endDate,repairWarranty.endDate);
+  const route=`/api/models/${modelC}/enrichment?key=${first.enrichment.key}`;
+  const pending=(await f.get(route)).body;
+  assert.equal(pending.model.resources[0].kind,'guide');assert.equal(pending.model.sources[0].evidenceLevel,'community_guide');
+  release();await new Promise(resolve=>setImmediate(resolve));
+  const complete=(await f.get(route)).body;
+  assert.equal(complete.enrichment.pending,false);assert.equal(complete.model.resources[0].url,fixtureGuideUrl);
+  assert.equal(complete.model.cpuTim,null);assert.equal(complete.model.gpuTim,null);
+  assert.equal(complete.device,undefined);assert.equal(complete.warranty,undefined);assertNoSerial(complete);
+});
+
 test('integrated catalog models skip GPU material enrichment and reject returned GPU grease in cached projections', async t=>{
   const requests=[];
   const f=await fixture(t,{resolver:async()=>({device:repairIdentity}),enricher:async input=>{requests.push(input);return repairResult();}});
@@ -920,7 +1004,7 @@ test('complete local repair data skip enrichment while manufacturer warranty rem
     enricher:async()=>{enrichments++;throw new Error('Must not request repair data');}});
   await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture local platform',modelCode:repairIdentity.modelCode,
     cpuTim:'Local verified CPU material',gpuTim:'Local verified GPU material',gpuType:'discrete',verificationStatus:'verified',
-    ...localSpecificationFields,resources:officialSpecificationResources()}]);
+    ...localSpecificationFields,resources:[...officialSpecificationResources(),...communityGuideResult().resources]}]);
   for(let index=0;index<2;index++){
     const response=await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
     assert.equal(response.body.model.cpuTim,'Local verified CPU material');
@@ -937,7 +1021,7 @@ test('missing materials fetch once and persist evidence across restart and model
   const f=await fixture(t,{resolver:async()=>{lookups++;return {device:repairIdentity,warranty:repairWarranty};},
     enricher:async request=>{requests.push(request);enrichments++;return repairResult();}});
   await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture exact platform',modelCode:repairIdentity.modelCode,cpuTim:null,gpuTim:null,gpuType:'discrete',
-    ...localSpecificationFields,resources:officialSpecificationResources()}]);
+    ...localSpecificationFields,resources:[...officialSpecificationResources(),...communityGuideResult().resources]}]);
   const first=await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'});
   assert.equal(first.body.model.id,modelC);assert.match(first.body.model.cpuTim,/维修参考/);
   assert.equal(first.body.model.sources[0].evidenceLevel,'official_repair_reference');
@@ -1368,14 +1452,17 @@ test('platform specification cache never spreads MT-specific thermal values to a
     const result=platformBridgeResult(key);
     result.fields.cpuTim='Fixture MT-specific factory paste';result.fields.gpuTim='Fixture MT-specific factory paste';
     result.sources.push({title:'Fixture exact MT factory evidence',url:'https://download.lenovo.com/fixture-factory.pdf',scope:'Exact MT only.',evidenceLevel:'factory'});
+    result.sources.push(...communityGuideResult().sources);result.resources.push(...communityGuideResult().resources);
     return result;
   }});
   await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture generic platform',modelCode:key,manufacturerProductKey:key}]);
   const serial=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body.model;
   assert.equal(serial.id,modelC);assert.equal(serial.cpuTim,'Fixture MT-specific factory paste');
+  assert.ok(serial.resources.some(resource=>resource.kind==='guide'));
   const detail=(await f.get(`/api/models/${modelC}`)).body.model;
   assert.equal(detail.memorySlotsTotal,2);assert.equal(detail.ssdSlotsTotal,2);
   assert.equal(detail.cpuTim,null);assert.equal(detail.gpuTim,null);
+  assert.ok(!detail.resources.some(resource=>resource.kind==='guide'));assert.ok(!detail.sources.some(source=>source.evidenceLevel==='community_guide'));
 });
 
 test('background enrichment returns known model and live warranty promptly, persists partial documents and completes through scoped polling', async t=>{

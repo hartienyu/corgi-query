@@ -489,7 +489,17 @@
     for (const source of sources) {
       const item = element('li');
       if (typeof source === 'string') { const link = externalLink(source, source); if (link) item.append(link); else item.textContent = source; }
-      else if (source && typeof source === 'object') { const link = externalLink(source.url, source.title || source.name || '查看来源'); if (link) item.append(link); else item.textContent = source.title || source.name || ''; if (source.scope) item.append(element('p', 'source-scope', source.scope)); }
+      else if (source && typeof source === 'object') {
+        const link = externalLink(source.url, source.title || source.name || '查看来源');
+        if (link) item.append(link); else item.textContent = source.title || source.name || '';
+        if (source.scope) item.append(element('p', 'source-scope', source.scope));
+        if (source.evidenceLevel === 'community_guide') {
+          const attribution = element('p', 'source-scope');
+          attribution.append(externalLink('https://www.ifixit.com/', 'iFixit'), ' · ',
+            externalLink('https://creativecommons.org/licenses/by-nc-sa/3.0/', 'CC BY-NC-SA 3.0'));
+          item.append(attribution);
+        }
+      }
       if (item.textContent) ui.sources.append(item);
     }
     ui.sourcesDetails.hidden = !ui.sources.children.length && !ui.specDetails.children.length; ui.sourcesDetails.open = false;

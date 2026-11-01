@@ -65,7 +65,7 @@ function publicModel(value, brands) {
   const links = list => Array.isArray(list) ? list.slice(0, 20).flatMap(item => {
     const url = safeUrl(item?.url);
     return url ? [{ title: cleanText(item.title, 160) || '资料链接', url, kind: cleanText(item.kind, 40), timestamp: cleanText(item.timestamp, 40), reviewedAt: cleanText(item.reviewedAt, 40), scope: cleanText(item.scope, 500),
-      ...(['factory','official_repair_reference','official_specification'].includes(item.evidenceLevel) ? {evidenceLevel:item.evidenceLevel} : {}) }] : [];
+      ...(['factory','official_repair_reference','official_specification'].includes(item.evidenceLevel) || item.evidenceLevel === 'community_guide' && communityGuideUrl(item.url) ? {evidenceLevel:item.evidenceLevel} : {}) }] : [];
   }) : [];
   const images = Array.isArray(value.images) ? value.images.slice(0, 12).flatMap(item => {
     const url = safeUrl(item?.url);
@@ -133,7 +133,23 @@ function missingRepair(model) {
   return [...repairTextFields.filter(key => !(key === 'gpuTim' && model.gpuType === 'integrated') && !hasMaterial(model[key])),
     ...(!gpuType(model.gpuType) ? ['gpuType'] : []), ...repairSlotFields.filter(key => !validSlotCount(model[key])),
     ...(!resources.some(item => ['manual','manuals'].includes(item.kind)) ? ['manual'] : []),
-    ...(!resources.some(item => item.kind === 'specification') ? ['specification'] : [])];
+    ...(!resources.some(item => item.kind === 'specification') ? ['specification'] : []),
+    ...(!resources.some(item => item.kind === 'guide' && communityGuideUrl(item.url)) ? ['guide'] : [])];
+}
+function communityGuideUrl(value) {
+  try {
+    // Canonical guide links only: no credentials, explicit port, query, fragment,
+    // API, Answers, category or shop URLs. Nothing from this host is OEM evidence.
+    if (typeof value !== 'string' || !/^https:\/\/(?:www\.)?ifixit\.com\//i.test(value)) return false;
+    const url = new URL(value);
+    const match = /^\/Guide\/([^/]{1,600})\/([1-9]\d{0,11})\/?$/.exec(url.pathname);
+    if (!match || url.username || url.password || url.port || url.search || url.hash) return false;
+    return !/[\/\\\u0000-\u001f\u007f]/.test(decodeURIComponent(match[1]));
+  } catch { return false; }
+}
+function ifixitHost(value) {
+  try { return ['ifixit.com','www.ifixit.com'].includes(new URL(value).hostname.toLowerCase()); }
+  catch { return false; }
 }
 function officialDocumentUrl(value) {
   try {
@@ -169,12 +185,13 @@ function safeEnrichment(value, serial) {
   const sources = Array.isArray(value?.sources) ? value.sources.slice(0,20).flatMap(source => {
     const url = providerUrl(source?.url,serial);
     const scope = providerText(source?.scope,serial,1000);
-    if (!url || !scope || !['factory','official_repair_reference','official_specification'].includes(source?.evidenceLevel) ||
+    if (!url || !scope || !['factory','official_repair_reference','official_specification','community_guide'].includes(source?.evidenceLevel) ||
+        (source.evidenceLevel === 'community_guide' ? !communityGuideUrl(source.url) : ifixitHost(url)) ||
         source.evidenceLevel === 'official_specification' && !officialDocumentUrl(url)) return [];
     return [{title:providerText(source.title,serial,160) || '维修资料来源',url,scope,evidenceLevel:source.evidenceLevel}];
   }) : [];
   const fields = {};
-  if (sources.length) for (const key of ['cpuTim','gpuTim']) {
+  if (sources.some(source => ['factory','official_repair_reference'].includes(source.evidenceLevel))) for (const key of ['cpuTim','gpuTim']) {
     const text = providerText(value?.fields?.[key],serial,180);
     // A repair recommendation must stay visibly distinct from factory TIM.
     if (hasMaterial(text) && (sources.some(source => source.evidenceLevel === 'factory') || /维修参考|维修用料/.test(text))) fields[key] = text;
@@ -189,8 +206,11 @@ function safeEnrichment(value, serial) {
   }
   const resources = sources.length && Array.isArray(value?.resources) ? value.resources.slice(0,20).flatMap(item => {
     const url = providerUrl(item?.url,serial), scope = providerText(item?.scope,serial,1000);
-    if (!url || !officialDocumentUrl(url) || !scope || !['manual','manuals','specification','product'].includes(item?.kind)) return [];
-    return [{title:providerText(item.title,serial,160) || '官方资料',url,kind:item.kind,scope}];
+    if (!url || !scope) return [];
+    if (item?.kind === 'guide') {
+      if (!communityGuideUrl(item.url) || !sources.some(source => source.evidenceLevel === 'community_guide' && source.url === url)) return [];
+    } else if (!officialDocumentUrl(url) || !['manual','manuals','specification','product'].includes(item?.kind)) return [];
+    return [{title:providerText(item.title,serial,160) || (item.kind === 'guide' ? 'iFixit 拆机指南' : '官方资料'),url,kind:item.kind,scope}];
   }) : [];
   const enriched = Object.keys(fields).length || resources.length;
   const status = enriched ? 'enriched' : ['not_found','unsupported','unavailable'].includes(value?.status) ? value.status : 'not_found';
@@ -559,7 +579,7 @@ export async function createApp(options = {}) {
       if (values.length && new Set(values).size === 1) fields[key] = values[0];
     }
     return mergeRepairFields(model,fields,platform.flatMap(entry => entry.sources.filter(source => source.evidenceLevel === 'official_specification')),
-      platform.flatMap(entry => entry.resources));
+      platform.flatMap(entry => entry.resources.filter(resource => resource.kind !== 'guide')));
   }
   function cachedEnrichmentByKey(cacheKey) {
     const row = readEnrichment.get(cacheKey);
