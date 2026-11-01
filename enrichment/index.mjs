@@ -2,11 +2,12 @@ import { enrichLenovoThermal, PROVIDER_VERSION as THERMAL_VERSION } from './leno
 import { enrichOfficialSpecs, PROVIDER_VERSION as SPECS_VERSION } from './official-specs.mjs';
 import { enrichOfficialManuals, PROVIDER_VERSION as MANUALS_VERSION } from './official-manuals.mjs';
 import { enrichLenovoCn, PROVIDER_VERSION as CN_VERSION } from './lenovo-cn.mjs';
+import { enrichLenovoRepairDocs, PROVIDER_VERSION as REPAIR_VERSION } from './lenovo-repair-docs.mjs';
 
-export const ENRICHMENT_VERSION = `repair-enrichment-v3:${THERMAL_VERSION}:${SPECS_VERSION}:${MANUALS_VERSION}:${CN_VERSION}`;
+export const ENRICHMENT_VERSION = `repair-enrichment-v4:${THERMAL_VERSION}:${SPECS_VERSION}:${MANUALS_VERSION}:${CN_VERSION}:${REPAIR_VERSION}`;
 const targets = ['cpuTim','gpuTim','memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType','manual','specification'];
 
-export function createRepairEnricher({thermal = enrichLenovoThermal, specifications = enrichOfficialSpecs, manuals = enrichOfficialManuals, china = enrichLenovoCn} = {}) {
+export function createRepairEnricher({thermal = enrichLenovoThermal, specifications = enrichOfficialSpecs, manuals = enrichOfficialManuals, china = enrichLenovoCn, repairDocs = enrichLenovoRepairDocs} = {}) {
   return async function enrich({brandId,device = {},model = {},missing = targets,signal,onPartial} = {}) {
     const requested = new Set(missing);
     const input = {brandId,device:{displayName:device.displayName || null,modelCode:device.modelCode || null,
@@ -14,34 +15,60 @@ export function createRepairEnricher({thermal = enrichLenovoThermal, specificati
       hpSupportModelId:device.hpSupportModelId || null,hpSupportSeriesId:device.hpSupportSeriesId || null},model,signal};
     const parts = [];
     function snapshot() {
-      const fields = Object.assign({},...parts.map(part => part.fields || {}));
+      const fields = {};
+      // Prefer an earlier exact specification over a later shared-guide range.
+      // Each later source only fills facts the higher-priority source omitted.
+      for(const part of parts)for(const [key,value] of Object.entries(part.fields||{})){
+        if(!Object.hasOwn(fields,key)&&value!==null&&value!==undefined&&value!=='')fields[key]=value;
+      }
       const sources = [...new Map(parts.flatMap(part => part.sources || []).map(item => [JSON.stringify([item.url,item.scope,item.evidenceLevel]),item])).values()];
       const resources = [...new Map(parts.flatMap(part => part.resources || []).map(item => [item.url,item])).values()];
       return {providerVersion:ENRICHMENT_VERSION,fields,sources,resources,
         status:parts.some(part => part.status === 'unavailable') ? 'unavailable' : Object.keys(fields).length || resources.length ? 'enriched' :
           parts.length && parts.every(part => part.status === 'unsupported') ? 'unsupported' : 'not_found'};
     }
-    async function run(provider) {
+    async function run(provider,overrides={}) {
       const slot=parts.length;parts.push({status:'not_found'});
       const publish=result=>{
         parts[slot]=result || {status:'not_found'};
         try { onPartial?.(snapshot()); } catch {}
       };
       let result;
-      try { result=await provider({...input,onPartial:publish}); }
+      try { result=await provider({...input,...overrides,onPartial:publish}); }
       catch { result={...parts[slot],status:'unavailable'}; }
       publish(result);return result;
     }
-    const jobs = [];
-    if (requested.has('cpuTim') || requested.has('gpuTim')) jobs.push(thermal);
-    if (['memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType','specification'].some(key => requested.has(key))) jobs.push(specifications);
-    const pending=jobs.map(run);
+    let chinaPending;
+    function chinaFallback() {
+      if(brandId!=='lenovo'||signal?.aborted)return Promise.resolve(null);
+      if(!chinaPending){
+        const partial=snapshot();
+        chinaPending=run(china,{model:{...model,resources:[...(model.resources||[]),...partial.resources]}});
+      }
+      return chinaPending;
+    }
+    const pending=[];
+    if (requested.has('cpuTim') || requested.has('gpuTim')) pending.push((async()=>{
+      await run(thermal);
+      const fields={...model,...snapshot().fields};
+      if(brandId==='lenovo'&&!signal?.aborted&&['cpuTim','gpuTim'].some(key=>requested.has(key)&&!fields[key]))await run(repairDocs);
+    })());
+    if (['memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType','specification'].some(key => requested.has(key))) pending.push((async()=>{
+      await run(specifications);
+      // Existing manual links do not establish that their specification tables
+      // have been read. A China-only platform can still supply missing facts.
+      const fields={...model,...snapshot().fields};
+      const noSpecification=![...(model.resources||[]),...snapshot().resources].some(item=>item.kind==='specification');
+      const missingFact=['memorySlotsTotal','memoryType','ssdSlotsTotal','ssdType'].some(key=>requested.has(key)&&
+        (key.endsWith('Total')?!Number.isInteger(fields[key]):!fields[key]));
+      if(missingFact||requested.has('specification')&&noSpecification)await chinaFallback();
+    })());
     if (requested.has('manual')) pending.push((async()=>{
       const result=await run(manuals);
       // Start the China fallback as soon as the international directory finishes,
       // without waiting for unrelated specifications or thermal requests.
       const hasManual=[...(model.resources || []),...(result?.resources || [])].some(item=>['manual','manuals'].includes(item.kind));
-      if (brandId==='lenovo' && !hasManual && !signal?.aborted) await run(china);
+      if (!hasManual) await chinaFallback();
     })());
     await Promise.all(pending);
     return snapshot();

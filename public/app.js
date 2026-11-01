@@ -18,11 +18,12 @@
   const commentActions = new Set();
   const deletedComments = new Map();
   const commentEpochs = new Map();
-  const controllers = { identify: null, models: null, model: null, comments: null };
+  const controllers = { identify: null, models: null, model: null, comments: null, enrichment: null };
   const imageLabels = { screws: '螺丝位置', cables: '后盖排线', battery: '电池接口', thermal: '导热位置' };
   let configPromise = null;
   let searchTimer;
   let connectorTimer;
+  let enrichmentPoll = null;
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -89,7 +90,72 @@
     automatic.textContent = !normalizedSerial() ? '品牌：自动' : candidate ? `自动（${candidate.name.split('/')[0].trim()}）` : '自动（未知）';
   }
   function closeConnector() { clearTimeout(connectorTimer); ui.connectorPopover.hidden = true; ui.connectorHelp.setAttribute('aria-expanded', 'false'); ui.connectorMedia.querySelector('video')?.pause(); }
+  function stopEnrichmentPolling() {
+    if (enrichmentPoll) { clearTimeout(enrichmentPoll.timer); clearTimeout(enrichmentPoll.deadlineTimer); }
+    enrichmentPoll = null;
+    controllers.enrichment?.abort(); controllers.enrichment = null;
+    if (ui.message.textContent === '正在补充资料…') showMessage('');
+  }
+  function mergePolledModel(previous, incoming) {
+    const model = {...previous,...incoming,id:previous.id};
+    for (const key of ['cpuTim','gpuTim','memoryType','ssdType']) {
+      if (typeof previous[key] === 'string' && previous[key].trim()) model[key] = previous[key];
+    }
+    for (const key of ['memorySlotsTotal','ssdSlotsTotal']) {
+      if (Number.isInteger(previous[key]) && previous[key] >= 0) model[key] = previous[key];
+    }
+    if (typeof previous.invertedMotherboard === 'boolean') model.invertedMotherboard = previous.invertedMotherboard;
+    if (previous.batteryConnector) model.batteryConnector = previous.batteryConnector;
+    for (const key of ['resources','sources','images']) {
+      const seen = new Set();
+      model[key] = [...(previous[key] || []),...(incoming[key] || [])].filter(item => {
+        const identity = JSON.stringify(key === 'sources' ? [item?.url,item?.scope,item?.evidenceLevel] : [item?.kind,item?.url]);
+        if (seen.has(identity)) return false;
+        seen.add(identity); return true;
+      });
+    }
+    return model;
+  }
+  function startEnrichmentPolling(metadata, version) {
+    stopEnrichmentPolling();
+    if (!metadata?.pending || !/^[a-f0-9]{64}$/.test(metadata.key || '') || !state.model) return;
+    const poll = {key:metadata.key,modelId:state.model.id,version,attempts:0,until:Date.now()+30000,timer:null};
+    enrichmentPoll = poll; showMessage('正在补充资料…');
+    function finish() {
+      if (enrichmentPoll !== poll) return;
+      stopEnrichmentPolling();
+      if (ui.message.textContent === '正在补充资料…') showMessage('');
+    }
+    function current() { return enrichmentPoll === poll && version === state.version && state.model?.id === poll.modelId && !ui.result.hidden; }
+    async function refresh() {
+      if (!current()) return;
+      if (++poll.attempts > 15 || Date.now() >= poll.until) { finish(); return; }
+      const controller = new AbortController(); controllers.enrichment = controller;
+      try {
+        const data = await api(`/api/models/${encodeURIComponent(poll.modelId)}/enrichment?key=${poll.key}`,{},controller);
+        if (!current() || controller.signal.aborted) return;
+        if (data.enrichment?.key !== poll.key || !data.model?.id || data.model.brandId !== state.model.brandId) { finish(); return; }
+        // Keep the selected alias stable for an open comment editor and comment
+        // drafts while the background job may link it to a canonical platform.
+        const previous = state.model;
+        const updated = mergePolledModel(previous,data.model);
+        if (JSON.stringify(updated) !== JSON.stringify(previous)) {
+          state.model = updated;
+          renderModel(updated,true,previous);
+        }
+        if (!data.enrichment.pending) { finish(); return; }
+      } catch (error) {
+        if (!current() || controller.signal.aborted && !error.isTimeout) return;
+      }
+      if (!current()) return;
+      if (poll.attempts >= 15 || Date.now() >= poll.until) { finish(); return; }
+      poll.timer = setTimeout(refresh,2000);
+    }
+    poll.deadlineTimer = setTimeout(finish,30000);
+    poll.timer = setTimeout(refresh,2000);
+  }
   function resetView() {
+    stopEnrichmentPolling();
     state.version += 1;
     state.model = null; state.device = null; state.warranty = null; state.brandId = ''; state.matchMode = '';
     for (const key of Object.keys(controllers)) { controllers[key]?.abort(); controllers[key] = null; }
@@ -154,7 +220,7 @@
       if (data.status === 'needs_brand') { requestBrand(data.message); return; }
       if (data.status === 'matched' && data.model?.id) {
         state.brandId = brandId; state.device = data.device || null; state.warranty = data.warranty || null;
-        await selectModel(data.model.id, 'serial', version, data.model); return;
+        await selectModel(data.model.id, 'serial', version, data.model, data.enrichment); return;
       }
       if (['not_found', 'not_configured', 'provider_unavailable', 'needs_model'].includes(data.status)) {
         showMessage(data.message || '厂商查询暂时不可用，请稍后重试。', true);
@@ -181,6 +247,7 @@
   }
   async function openModelPicker(version, resetSearch = false) {
     if (version !== state.version || !brandFor(state.brandId)) return;
+    stopEnrichmentPolling();
     state.model = null; state.device = null; state.warranty = null; state.matchMode = '';
     closeConnector();
     ui.result.hidden = true; ui.catalogBack.hidden = true; ui.picker.hidden = false;
@@ -213,6 +280,7 @@
         button.addEventListener('click', () => {
           if (state.queryBusy || ui.picker.hidden || brandId !== state.brandId || version !== state.version) return;
           const nextVersion = ++state.version;
+          stopEnrichmentPolling();
           clearTimeout(searchTimer);
           for (const key of ['models', 'model', 'comments']) { controllers[key]?.abort(); controllers[key] = null; }
           state.device = null; state.warranty = null;
@@ -227,6 +295,7 @@
   }
   function returnToModelPicker() {
     if (state.matchMode !== 'catalog') return;
+    stopEnrichmentPolling();
     const version = ++state.version;
     clearTimeout(searchTimer);
     for (const key of Object.keys(controllers)) { controllers[key]?.abort(); controllers[key] = null; }
@@ -234,16 +303,19 @@
     setLink(ui.lookupHelp, officialUrl(state.brandId, brandFor(state.brandId)?.warrantyUrl));
     openModelPicker(version);
   }
-  async function selectModel(id, mode, version, identifiedModel = null) {
+  async function selectModel(id, mode, version, identifiedModel = null, identifiedEnrichment = null) {
+    stopEnrichmentPolling();
     setBusy(true);
     ui.modelSearch.disabled = true;
     ui.modelOptions.querySelectorAll('button').forEach(button => { button.disabled = true; });
     try {
       let model = mode === 'serial' ? identifiedModel : null;
+      let enrichment = identifiedEnrichment;
       if (!model) {
         const controller = new AbortController(); controllers.model = controller;
         const data = await api(`/api/models/${encodeURIComponent(id)}`, {}, controller);
         model = data.model;
+        enrichment = data.enrichment;
         if (!model?.id) throw new Error('该型号资料暂时不可用。');
       }
       if (version !== state.version) return;
@@ -252,6 +324,7 @@
       ui.picker.hidden = true; ui.lookupHelp.hidden = true; ui.result.hidden = false; ui.catalogBack.hidden = mode !== 'catalog'; ui.app.classList.remove('is-home'); showMessage('');
       state.imageKind = 'screws'; ui.commentText.value = ''; ui.commentMessage.textContent = ''; ui.commentMessage.classList.remove('is-error');
       renderModel(model); loadComments(model.id, version);
+      startEnrichmentPolling(enrichment,version);
     } catch (error) {
       if (version === state.version) {
         showMessage(errorMessage(error), true);
@@ -273,7 +346,7 @@
   }
   function slotValue(value, type) {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return '待确认';
-    const label = shortValue(type).replace(new RegExp(`^${value}\\s*个\\s*`), '');
+    const label = (typeof type === 'string' ? type.trim() : '').replace(new RegExp(`^${value}\\s*个\\s*`), '');
     return `${value} 个${label ? ' ' + label : ''}`;
   }
   function connectorLabel(connector) {
@@ -286,7 +359,8 @@
     return names[value] || value;
   }
   function modelImages() { return Array.isArray(state.model?.images) ? state.model.images.filter(item => item && safeUrl(item.url)) : []; }
-  function renderModel(model) {
+  function renderModel(model, preserveView = false, previous = null) {
+    const sourcesOpen = ui.sourcesDetails.open;
     ui.modelTitle.textContent = state.device?.displayName || model.displayName || model.modelCode || '设备资料';
     const modelCode = state.device?.modelCode === state.device?.displayName ? state.device?.manufacturerSku : state.device?.modelCode;
     ui.modelSubtitle.textContent = [modelCode || model.modelCode, model.year].filter(Boolean).join(' · ');
@@ -297,14 +371,17 @@
     ui.configuration.textContent = configurationText ? `出厂配置：${configurationText}` : '';
     ui.configuration.hidden = !configurationText;
     setLink(ui.configurationLink, state.matchMode !== 'catalog' && model.brandId === 'lenovo' ? officialUrl(model.brandId, null, 'configuration') : null);
-    renderWarranty();
+    if (!preserveView) renderWarranty();
     renderMaterial(ui.cpu, model.cpuTim); renderMaterial(ui.gpu, model.gpuTim);
     ui.inverted.textContent = model.invertedMotherboard === true ? '是' : model.invertedMotherboard === false ? '否' : '待确认';
     ui.battery.textContent = connectorLabel(model.batteryConnector);
-    ui.memory.textContent = slotValue(configuration?.memorySlotsTotal ?? model.memorySlotsTotal, model.memoryType); ui.ssd.textContent = slotValue(model.ssdSlotsTotal, model.ssdType);
+    ui.memory.textContent = slotValue(model.memorySlotsTotal ?? configuration?.memorySlotsTotal, model.memoryType); ui.ssd.textContent = slotValue(model.ssdSlotsTotal, model.ssdType);
     const storageConditions = typeof model.ssdType === 'string' ? model.ssdType.split(/[；;]/).filter(part => /互斥|二选一/.test(part)).join('；') : '';
     ui.slotNote.textContent = storageConditions ? `存储布局：${storageConditions}` : ''; ui.slotNote.hidden = !storageConditions;
-    renderConnector(); renderDiagram(); renderResources(model);
+    if (!preserveView || JSON.stringify(previous?.batteryConnector) !== JSON.stringify(model.batteryConnector)) renderConnector();
+    if (!preserveView || JSON.stringify(previous?.images) !== JSON.stringify(model.images)) renderDiagram();
+    renderResources(model);
+    if (preserveView) ui.sourcesDetails.open = sourcesOpen;
   }
   function renderWarranty() {
     const warranty = state.matchMode === 'catalog' ? null : state.warranty;
@@ -521,6 +598,7 @@
   document.addEventListener('click', event => { if (!ui.connectorGroup.contains(event.target)) closeConnector(); });
   ui.image.addEventListener('error', () => { ui.figure.hidden = true; ui.diagramEmpty.hidden = false; ui.diagramEmptyText.textContent = '配图暂时无法加载'; });
   ui.commentForm.addEventListener('submit', postComment);
+  window.addEventListener('pagehide',stopEnrichmentPolling);
   ui.commentUndo.addEventListener('click', async () => {
     const comment = deletedComments.get(state.model?.id);
     if (!comment) return;

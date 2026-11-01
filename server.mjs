@@ -438,7 +438,10 @@ export async function createApp(options = {}) {
   resolver ||= identifyManufacturer;
   const enricher = options.enricher || enrichRepairModel;
   const enrichmentVersion = options.enrichmentVersion || ENRICHMENT_VERSION;
-  const enrichmentTimeoutMs = Math.max(1,Math.min(options.enrichmentTimeoutMs ?? 8000,12000));
+  const enrichmentTimeoutMs = Math.max(1,Math.min(options.enrichmentTimeoutMs ?? 25000,30000));
+  const enrichmentResponseWaitMs = Math.max(0,Math.min(options.enrichmentResponseWaitMs ??
+    (options.enrichmentTimeoutMs === undefined ? 4000 : enrichmentTimeoutMs),enrichmentTimeoutMs));
+  const enrichmentMaxJobs = Math.max(1,Math.min(options.enrichmentMaxJobs ?? 4,16));
   const enrichmentNegativeTTLms = Math.max(1,options.enrichmentNegativeTTLms ?? 24 * 60 * 60 * 1000);
   const enrichmentFailureTTLms = Math.max(1,options.enrichmentFailureTTLms ?? 60 * 1000);
   const enrichmentInflight = new Map();
@@ -538,8 +541,8 @@ export async function createApp(options = {}) {
     return mergeRepairFields(model,fields,platform.flatMap(entry => entry.sources.filter(source => source.evidenceLevel === 'official_specification')),
       platform.flatMap(entry => entry.resources));
   }
-  function cachedEnrichment(identity) {
-    const row = readEnrichment.get(enrichmentKey(identity));
+  function cachedEnrichmentByKey(cacheKey) {
+    const row = readEnrichment.get(cacheKey);
     if (!row || row.providerVersion !== enrichmentVersion) return null;
     try {
       const fields = JSON.parse(row.fieldsJson), sources = JSON.parse(row.sourcesJson), resources = JSON.parse(row.resourcesJson);
@@ -547,62 +550,83 @@ export async function createApp(options = {}) {
     }
     catch { return null; }
   }
+  function cachedEnrichment(identity) { return cachedEnrichmentByKey(enrichmentKey(identity)); }
+  function enrichmentState(identity) {
+    const key = enrichmentKey(identity);
+    return {key,pending:enrichmentInflight.has(key)};
+  }
   async function enrichModel(model, identity, serial) {
     if (!missingRepair(model).length) return model;
     const cacheKey = enrichmentKey(identity);
     const cached = cachedEnrichment(identity);
     if (cached && cached.canonicalId !== model.id) associateEnrichment.run(model.id,cacheKey);
     const merged = cached ? mergeRepairFields(model,cached.fields,cached.sources,cached.resources) : model;
-    if (!missingRepair(merged).length || cached && (!cached.retryAfter || Date.parse(cached.retryAfter) > Date.now())) return merged;
-    let pending = enrichmentInflight.get(cacheKey);
-    if (!pending) {
-      pending = (async () => {
+    let job = enrichmentInflight.get(cacheKey);
+    if (!job && (!missingRepair(merged).length || cached && (!cached.retryAfter || Date.parse(cached.retryAfter) > Date.now()))) return merged;
+    if (!job && enrichmentInflight.size >= enrichmentMaxJobs) return merged;
+    if (!job) {
+      job = {identity:{...identity},modelId:model.id,promise:null,cancel:null};
+      enrichmentInflight.set(cacheKey,job);
+      job.promise = (async () => {
         const controller = new AbortController();
         let timeout;
         let value;
         let partial = {};
+        let acceptingPartials = true;
+        function persist(result, final) {
+          const fresh = safeEnrichment(result,serial);
+          const previous = cachedEnrichment(identity);
+          const fields = {...fresh.fields,...previous?.fields};
+          const sourceKeys = new Set();
+          const sources = [...(previous?.sources || []),...fresh.sources].filter(source => {
+            const key = JSON.stringify([source.url,source.scope,source.evidenceLevel]);
+            if (sourceKeys.has(key)) return false;
+            sourceKeys.add(key); return true;
+          }).slice(0,20);
+          const resourceUrls = new Set();
+          const resources = [...(previous?.resources || []),...fresh.resources].filter(item => {
+            if (resourceUrls.has(item.url)) return false;
+            resourceUrls.add(item.url); return true;
+          }).slice(0,20);
+          const status = Object.keys(fields).length || resources.length ? 'enriched' : fresh.status;
+          const checkedAt = new Date().toISOString();
+          const complete = final && !missingRepair(mergeRepairFields(model,fields,sources,resources)).length;
+          const retryAfter = complete ? null : new Date(Date.now() + (!final || result?.status === 'unavailable' ? enrichmentFailureTTLms : enrichmentNegativeTTLms)).toISOString();
+          saveEnrichment.run(cacheKey,identity.brandId,identity.modelCode,identity.manufacturerSku,identity.machineType,
+            previous?.canonicalId || model.id,status,JSON.stringify(fields),JSON.stringify(sources),JSON.stringify(resources),enrichmentVersion,checkedAt,retryAfter);
+          metadataVersion++;
+          return {fields,sources,resources};
+        }
         try {
           value = await Promise.race([
             Promise.resolve().then(() => enricher({brandId:identity.brandId,device:{modelCode:identity.modelCode,
               displayName:identity.displayName,manufacturerSku:identity.manufacturerSku,machineType:identity.machineType,
               hpSupportModelId:identity.hpSupportModelId,hpSupportSeriesId:identity.hpSupportSeriesId},
               model:{...merged,...cachedConfig?.hints?.get(model.id)},missing:missingRepair(merged),signal:controller.signal,
-              onPartial:result => { partial = result || {}; }})),
-            new Promise(resolve => { timeout = setTimeout(() => { controller.abort(); resolve({...partial,status:'unavailable'}); },enrichmentTimeoutMs); })
+              onPartial:result => {
+                if (!acceptingPartials) return;
+                partial = result || {};
+                persist(partial,false);
+              }})),
+            new Promise(resolve => {
+              job.cancel = () => { controller.abort(); resolve({...partial,status:'unavailable'}); };
+              timeout = setTimeout(job.cancel,enrichmentTimeoutMs);
+            })
           ]);
         } catch { value = {...partial,status:'unavailable'}; }
-        finally { clearTimeout(timeout); }
-        const fresh = safeEnrichment(value,serial);
-        const previous = cachedEnrichment(identity);
-        const fields = {...fresh.fields,...previous?.fields};
-        const sourceKeys = new Set();
-        const sources = [...(previous?.sources || []),...fresh.sources].filter(source => {
-          const key = JSON.stringify([source.url,source.scope,source.evidenceLevel]);
-          if (sourceKeys.has(key)) return false;
-          sourceKeys.add(key); return true;
-        }).slice(0,20);
-        const resourceUrls = new Set();
-        const resources = [...(previous?.resources || []),...fresh.resources].filter(item => {
-          if (resourceUrls.has(item.url)) return false;
-          resourceUrls.add(item.url); return true;
-        }).slice(0,20);
-        const status = Object.keys(fields).length || resources.length ? 'enriched' : fresh.status;
-        const checkedAt = new Date().toISOString();
-        const complete = !missingRepair(mergeRepairFields(model,fields,sources,resources)).length;
-        const retryAfter = complete ? null : new Date(Date.now() + (value?.status === 'unavailable' ? enrichmentFailureTTLms : enrichmentNegativeTTLms)).toISOString();
-        saveEnrichment.run(cacheKey,identity.brandId,identity.modelCode,identity.manufacturerSku,identity.machineType,
-          model.id,status,JSON.stringify(fields),JSON.stringify(sources),JSON.stringify(resources),enrichmentVersion,checkedAt,retryAfter);
-        metadataVersion++;
-        return {fields,sources,resources};
+        finally { acceptingPartials = false; clearTimeout(timeout); }
+        return persist(value,true);
       })();
-      enrichmentInflight.set(cacheKey,pending);
-      pending.finally(() => { if (enrichmentInflight.get(cacheKey) === pending) enrichmentInflight.delete(cacheKey); }).catch(() => {});
+      job.promise.finally(() => { if (enrichmentInflight.get(cacheKey) === job) enrichmentInflight.delete(cacheKey); }).catch(() => {});
     }
+    let responseTimer;
     try {
-      const result = await pending;
+      await Promise.race([job.promise,new Promise(resolve => { responseTimer = setTimeout(resolve,enrichmentResponseWaitMs); })]);
+      const result = cachedEnrichment(identity);
       const canonical = resolveModel(model.id,await config()) || model;
-      return mergeRepairFields(canonical,result.fields,result.sources,result.resources);
+      return result ? mergeRepairFields(canonical,result.fields,result.sources,result.resources) : canonical;
     } catch { return merged; }
+    finally { clearTimeout(responseTimer); }
   }
   function rememberIdentity(identity, canonicalId, productUrl) {
     const discoveredId = oemModelId(identity.brandId, identity.manufacturerSku || identity.modelCode);
@@ -686,7 +710,7 @@ export async function createApp(options = {}) {
             device: deviceName && modelCode ? { displayName: deviceName, modelCode, machineType, manufacturerSku,
               officialWarranty: publicOfficialWarranty(device.officialWarranty, serialNumber, brandId, manufacturerSku),
               configuration: publicConfiguration(device.configuration, serialNumber) } : null,
-            warranty, matchMethod: 'manufacturer' });
+            warranty, matchMethod: 'manufacturer',...(verifiedIdentity ? {enrichment:enrichmentState(verifiedIdentity)} : {}) });
           if (match) {
             model = resolveModel(match.modelId,index);
             if (model?.brandId !== match.brandId) model = null;
@@ -712,6 +736,25 @@ export async function createApp(options = {}) {
           });
           return json(res, 200, { models: matches });
         }
+        const pollRoute = pathname.match(/^\/api\/models\/([a-zA-Z0-9_-]+)\/enrichment$/);
+        if (pollRoute) {
+          if (req.method !== 'GET') throw new PublicError(405,'请使用 GET 查询');
+          limit(req,'enrichment-poll',300);
+          const cacheKey = url.searchParams.get('key');
+          if (!/^[a-f0-9]{64}$/.test(cacheKey || '')) throw new PublicError(400,'补充查询标识无效');
+          const model = resolveModel(pollRoute[1],index);
+          const job = enrichmentInflight.get(cacheKey);
+          const cached = cachedEnrichmentByKey(cacheKey);
+          const identity = job?.identity || cached;
+          const owner = resolveModel(job?.modelId || cached?.canonicalId,index,false);
+          if (!model || !identity || !owner || owner.id !== model.id || identity.brandId !== model.brandId || enrichmentKey(identity) !== cacheKey) {
+            throw new PublicError(404,'补充查询不存在');
+          }
+          // Polling reads only sanitized public progress for the original public
+          // identity. It never repeats an OEM serial lookup or starts a job.
+          const updated = cached ? mergeRepairFields(model,cached.fields,cached.sources,cached.resources) : model;
+          return json(res,200,{model:updated,enrichment:enrichmentState(identity)});
+        }
         const route = pathname.match(/^\/api\/models\/([a-zA-Z0-9_-]+)(?:\/(comments)(?:\/([a-zA-Z0-9_-]{1,120})\/(edit|delete|restore))?)?$/);
         if (route) {
           let model = resolveModel(route[1],index);
@@ -726,7 +769,7 @@ export async function createApp(options = {}) {
             const identity = {brandId:model.brandId,displayName:model.displayName,modelCode:model.modelCode || model.id,
               manufacturerSku:model.manufacturerSku || null,machineType:model.machineTypes.length === 1 ? model.machineTypes[0] : null};
             model = await enrichModel(model,identity,null);
-            return json(res, 200, { model });
+            return json(res, 200, { model,enrichment:enrichmentState(identity) });
           }
           if (route[2] && req.method === 'GET') return json(res, 200, { comments: queryComments.all(model.id,model.id) });
           if (route[2] && req.method === 'POST') {
@@ -765,7 +808,13 @@ export async function createApp(options = {}) {
   server.requestTimeout = 20_000;
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;
-  return { server, fingerprint, dataDir, close: async () => { if (server.listening) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } await Promise.allSettled([...enrichmentInflight.values()]); db.close(); } };
+  return { server, fingerprint, dataDir, close: async () => {
+    if (server.listening) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+    const jobs = [...enrichmentInflight.values()];
+    for (const job of jobs) job.cancel?.();
+    await Promise.allSettled(jobs.map(job => job.promise));
+    db.close();
+  } };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

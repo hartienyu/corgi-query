@@ -1252,3 +1252,128 @@ test('platform specification cache never spreads MT-specific thermal values to a
   assert.equal(detail.memorySlotsTotal,2);assert.equal(detail.ssdSlotsTotal,2);
   assert.equal(detail.cpuTim,null);assert.equal(detail.gpuTim,null);
 });
+
+test('background enrichment returns known model and live warranty promptly, persists partial documents and completes through scoped polling', async t=>{
+  let release,lookups=0,enrichments=0;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const manual=officialSpecificationResources()[0];
+  const f=await fixture(t,{enrichmentTimeoutMs:1000,enrichmentResponseWaitMs:5,
+    resolver:async()=>{lookups++;return {device:repairIdentity,warranty:repairWarranty};},
+    enricher:async({onPartial})=>{
+      enrichments++;
+      onPartial({status:'enriched',serialNumber:unknownSerial,fields:{gpuTim:`Unsafe ${unknownSerial} 维修参考`},resources:[manual],sources:[{
+        title:'Fixture manual progress',url:manual.url,scope:'Verified public manual directory progress.',evidenceLevel:'official_specification'}]});
+      await gate;return specificationResult();
+    }});
+  const first=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  assert.equal(first.status,'matched');assert.equal(first.warranty.endDate,repairWarranty.endDate);
+  assert.equal(first.model.memorySlotsTotal,null);assert.ok(first.model.resources.some(resource=>resource.kind==='manual'));
+  assert.equal(first.model.gpuTim,null);assertNoSerial(first);
+  assert.equal(first.enrichment.pending,true);assert.match(first.enrichment.key,/^[a-f0-9]{64}$/);assertNoSerial(first.enrichment);
+  const route=`/api/models/${first.model.id}/enrichment?key=${first.enrichment.key}`;
+  const progress=(await f.get(route)).body;
+  assert.equal(progress.enrichment.pending,true);assert.equal(progress.model.memorySlotsTotal,null);
+  assertNoSerial(progress);
+  assert.equal(lookups,1);assert.equal(enrichments,1,'Polling must not start a second provider job');
+  release();
+  const complete=(await f.get(route)).body;
+  assert.equal(complete.enrichment.pending,false);assert.equal(complete.model.memorySlotsTotal,2);assert.equal(complete.model.ssdSlotsTotal,2);
+  assert.equal(complete.device,undefined);assert.equal(complete.warranty,undefined);assertNoSerial(complete);
+  const cached=storedRows(f.dataDir,'SELECT cache_key,last_checked,fields_json,resources_json FROM model_enrichments')[0];
+  assert.equal(JSON.parse(cached.fields_json).ssdSlotsTotal,2);assert.ok(JSON.parse(cached.resources_json).some(resource=>resource.kind==='manual'));
+  await f.reopen();
+  assert.equal((await f.get(route)).body.enrichment.pending,false);
+  assert.equal((await f.get(route)).body.model.ssdSlotsTotal,2);
+  assert.deepEqual(storedRows(f.dataDir,'SELECT cache_key,last_checked,fields_json,resources_json FROM model_enrichments')[0],cached);
+  assert.equal(lookups,1);assert.equal(enrichments,1);
+});
+
+test('enrichment polling rejects invalid, unknown and other-model keys without starting lookups or enrichment', async t=>{
+  let release,lookups=0,enrichments=0;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const f=await fixture(t,{enrichmentTimeoutMs:1000,enrichmentResponseWaitMs:2,
+    resolver:async()=>{lookups++;return {device:repairIdentity};},enricher:async()=>{enrichments++;await gate;return specificationResult();}});
+  assert.equal((await f.get(`/api/models/${modelC}/enrichment?key=${'a'.repeat(64)}`)).status,404);
+  assert.equal(lookups,0);assert.equal(enrichments,0);
+  const first=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  assert.equal((await f.get(`/api/models/${first.model.id}/enrichment?key=invalid`)).status,400);
+  assert.equal((await f.get(`/api/models/${modelA}/enrichment?key=${first.enrichment.key}`)).status,404);
+  assert.equal((await f.get(`/api/models/${first.model.id}/enrichment?key=${'b'.repeat(64)}`)).status,404);
+  assert.equal((await f.post(`/api/models/${first.model.id}/enrichment?key=${first.enrichment.key}`,{})).status,405);
+  assert.equal(lookups,1);assert.equal(enrichments,1);
+  release();
+});
+
+test('simultaneous background identities keep independent progress and results while repeated queries share the same job', async t=>{
+  let releaseA,releaseB,enrichments=0,lookups=0;
+  const gates={FX91:new Promise(resolve=>{releaseA=resolve;}),FX92:new Promise(resolve=>{releaseB=resolve;})};
+  const identities={FX91:{displayName:'Fixture first background model',modelCode:'FX91000AAA',machineType:'FX91'},
+    FX92:{displayName:'Fixture second background model',modelCode:'FX92000AAA',machineType:'FX92'}};
+  const f=await fixture(t,{enrichmentTimeoutMs:1000,enrichmentResponseWaitMs:3,
+    resolver:async({serialNumber})=>{lookups++;return {device:serialNumber===registeredSerial?identities.FX91:identities.FX92};},
+    enricher:async({device})=>{enrichments++;await gates[device.machineType];return specificationResult({memorySlotsTotal:device.machineType==='FX91'?2:0});}});
+  const a=(await f.post('/api/identify',{serialNumber:registeredSerial,brandId:'lenovo'})).body;
+  const b=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  const aAgain=(await f.post('/api/identify',{serialNumber:registeredSerial,brandId:'lenovo'})).body;
+  assert.equal(a.enrichment.key,aAgain.enrichment.key);assert.notEqual(a.enrichment.key,b.enrichment.key);
+  assert.equal(enrichments,2);assert.equal(lookups,3);
+  releaseB();
+  const bDone=(await f.get(`/api/models/${b.model.id}/enrichment?key=${b.enrichment.key}`)).body;
+  const aPending=(await f.get(`/api/models/${a.model.id}/enrichment?key=${a.enrichment.key}`)).body;
+  assert.equal(bDone.enrichment.pending,false);assert.equal(bDone.model.memorySlotsTotal,0);
+  assert.equal(aPending.enrichment.pending,true);assert.equal(aPending.model.memorySlotsTotal,null);
+  releaseA();
+  const aDone=(await f.get(`/api/models/${a.model.id}/enrichment?key=${a.enrichment.key}`)).body;
+  assert.equal(aDone.enrichment.pending,false);assert.equal(aDone.model.memorySlotsTotal,2);
+  assert.equal(enrichments,2);assert.equal(lookups,3);
+});
+
+test('background hard deadline keeps sanitized partial fields, ends polling and ignores late callbacks', async t=>{
+  let signal,latePartial;
+  const f=await fixture(t,{enrichmentTimeoutMs:150,enrichmentResponseWaitMs:2,
+    resolver:async()=>({device:repairIdentity,warranty:repairWarranty}),enricher:async input=>{
+      signal=input.signal;latePartial=input.onPartial;input.onPartial(repairResult());return new Promise(()=>{});
+    }});
+  const first=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  assert.equal(first.enrichment.pending,true);assert.match(first.model.cpuTim,/PTM/);
+  await new Promise(resolve=>setTimeout(resolve,175));
+  const route=`/api/models/${first.model.id}/enrichment?key=${first.enrichment.key}`;
+  const done=(await f.get(route)).body;
+  assert.equal(done.enrichment.pending,false);assert.equal(signal.aborted,true);assert.match(done.model.cpuTim,/PTM/);
+  const before=storedRows(f.dataDir,'SELECT fields_json,last_checked,retry_after FROM model_enrichments')[0];
+  assert.ok(Date.parse(before.retry_after)-Date.parse(before.last_checked)<=65000);
+  latePartial(specificationResult());
+  assert.equal((await f.get(route)).body.model.memorySlotsTotal,null);
+  assert.deepEqual(storedRows(f.dataDir,'SELECT fields_json,last_checked,retry_after FROM model_enrichments')[0],before);
+});
+
+test('background platform association keeps the original polling key scoped through canonical aliases', async t=>{
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const key='Fixture_Background_Platform';
+  const f=await fixture(t,{enrichmentTimeoutMs:1000,enrichmentResponseWaitMs:2,resolver:async()=>({device:repairIdentity}),
+    enricher:async()=>{await gate;return platformBridgeResult(key);}});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture background local platform',modelCode:key,manufacturerProductKey:key}]);
+  const first=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  assert.notEqual(first.model.id,modelC);assert.equal(first.enrichment.pending,true);
+  const note=(await f.post(`/api/models/${first.model.id}/comments`,{text:'Fixture draft model comment retained'})).body.comment;
+  release();
+  const poll=(await f.get(`/api/models/${first.model.id}/enrichment?key=${first.enrichment.key}`)).body;
+  assert.equal(poll.model.id,modelC);assert.equal(poll.enrichment.pending,false);assert.equal(poll.model.ssdSlotsTotal,2);
+  assert.equal((await f.get(`/api/models/${modelC}/enrichment?key=${first.enrichment.key}`)).status,200);
+  assert.deepEqual((await f.get(`/api/models/${first.model.id}/comments`)).body.comments,[note]);
+  assert.equal((await f.get(`/api/models/${modelA}/enrichment?key=${first.enrichment.key}`)).status,404);
+});
+
+test('background concurrency is bounded and shutdown saves partial progress without waiting for an unresponsive provider', async t=>{
+  let started=0,signal;
+  const f=await fixture(t,{enrichmentTimeoutMs:1000,enrichmentResponseWaitMs:2,enrichmentMaxJobs:1,
+    resolver:async({serialNumber})=>({device:{displayName:'Fixture bounded model',modelCode:serialNumber===registeredSerial?'FXB1000AAA':'FXB2000AAA',machineType:serialNumber===registeredSerial?'FXB1':'FXB2'}}),
+    enricher:async input=>{started++;signal=input.signal;input.onPartial(repairResult());return new Promise(()=>{});}});
+  const a=(await f.post('/api/identify',{serialNumber:registeredSerial,brandId:'lenovo'})).body;
+  const b=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  assert.equal(a.enrichment.pending,true);assert.equal(b.enrichment.pending,false);assert.equal(started,1);
+  await f.reopen();assert.equal(signal.aborted,true);
+  const saved=(await f.get(`/api/models/${a.model.id}/enrichment?key=${a.enrichment.key}`)).body;
+  assert.equal(saved.enrichment.pending,false);assert.match(saved.model.cpuTim,/PTM/);assert.equal(started,1);
+});

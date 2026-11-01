@@ -172,15 +172,16 @@ export function parseOfficialSpecsText(content) {
   return {sections,fields:fieldsFromSections(sections)};
 }
 
-export async function extractPdfText(bytes,{signal,timeoutMs=6000}={}) {
-  if(!(bytes instanceof Uint8Array)||bytes.length>8_000_000||Buffer.from(bytes.subarray(0,5)).toString()!=='%PDF-') throw new Error('invalid_pdf');
+export async function extractPdfText(bytes,{signal,timeoutMs=6000,maxBytes=8_000_000,preservePageBreaks=false}={}) {
+  const maximum=Math.max(1,Math.min(maxBytes,20_000_000));
+  if(!(bytes instanceof Uint8Array)||bytes.length>maximum||Buffer.from(bytes.subarray(0,5)).toString()!=='%PDF-') throw new Error('invalid_pdf');
   if(signal?.aborted) throw new Error('aborted');
   const parent=path.resolve(tmpdir());
   const directory=await mkdtemp(path.join(parent,'corgi-spec-pdf-'));
   try {
     const file=path.join(directory,'source.pdf');
     await writeFile(file,bytes,{mode:0o600});
-    const {stdout}=await execute(process.env.PDFTOTEXT_BIN||'pdftotext',['-layout','-enc','UTF-8','-nopgbrk',file,'-'],{timeout:Math.max(1,Math.min(timeoutMs,8000)),maxBuffer:2_000_000,encoding:'utf8',signal,windowsHide:true});
+    const {stdout}=await execute(process.env.PDFTOTEXT_BIN||'pdftotext',['-layout','-enc','UTF-8',...(preservePageBreaks?[]:['-nopgbrk']),file,'-'],{timeout:Math.max(1,Math.min(timeoutMs,8000)),maxBuffer:2_000_000,encoding:'utf8',signal,windowsHide:true});
     return stdout;
   } finally {
     const resolved=path.resolve(directory);

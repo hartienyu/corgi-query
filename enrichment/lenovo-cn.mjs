@@ -1,6 +1,8 @@
 // Public Lenovo China knowledge search. Only public model identities are used.
-// A shared user guide establishes a document link, never slot counts or TIM.
-export const PROVIDER_VERSION = 'lenovo-cn-knowledge-v1';
+// Shared-guide facts require an exact applicability table and invariant counts.
+import {extractPdfText} from './official-specs.mjs';
+import {parseLenovoCnGuideText,PROVIDER_VERSION as GUIDE_VERSION} from './lenovo-cn-specs.mjs';
+export const PROVIDER_VERSION = `lenovo-cn-knowledge-v2:${GUIDE_VERSION}`;
 const ORIGIN = 'https://iknow.lenovo.com.cn';
 const API = `${ORIGIN}/knowledgeapi/api/knowledge/`;
 const PDF_HOSTS = new Set(['chinakb.lenovo.com.cn','download.lenovo.com']);
@@ -83,12 +85,13 @@ async function bytes(response,maximum) {
   const result=new Uint8Array(size);let offset=0;for(const part of parts){result.set(part,offset);offset+=part.length;}return result;
 }
 
-export function createLenovoChinaEnricher({fetchImpl=globalThis.fetch,timeoutMs=2800,cacheTtlMs=30*60*1000,now=Date.now}={}) {
-  const cache=new Map(),validatedPdfs=new Map();
+export function createLenovoChinaEnricher({fetchImpl=globalThis.fetch,pdfTextImpl=extractPdfText,timeoutMs=2800,pdfTimeoutMs=12000,cacheTtlMs=30*60*1000,now=Date.now}={}) {
+  const cache=new Map(),documents=new Map();
   function remember(map,key,value){if(map.size>=256)map.delete(map.keys().next().value);map.set(key,{value,expires:now()+cacheTtlMs});return value;}
   function recalled(map,key){const entry=map.get(key);if(entry&&entry.expires>now())return entry.value;map.delete(key);return null;}
   async function request(url,signal,maximum,kind) {
-    const requestSignal=signal?AbortSignal.any([signal,AbortSignal.timeout(Math.max(1,Math.min(timeoutMs,3500)))]):AbortSignal.timeout(Math.max(1,Math.min(timeoutMs,3500)));
+    const duration=kind==='pdf'?Math.max(1,Math.min(pdfTimeoutMs,18000)):Math.max(1,Math.min(timeoutMs,3500));
+    const requestSignal=signal?AbortSignal.any([signal,AbortSignal.timeout(duration)]):AbortSignal.timeout(duration);
     let target=url;
     for(let redirects=0;redirects<=2;redirects++){
       const response=await fetchImpl(target,{signal:requestSignal,redirect:'manual',headers:{Accept:kind==='pdf'?'application/pdf':'application/json'}});
@@ -104,7 +107,15 @@ export function createLenovoChinaEnricher({fetchImpl=globalThis.fetch,timeoutMs=
     throw Error('too_many_redirects');
   }
   async function json(url,signal){const hit=recalled(cache,url);if(hit)return hit;const result=await request(url,signal,1_000_000,'json');const data=JSON.parse(new TextDecoder().decode(result.body));if(data?.code!==200||!data.data||typeof data.data!=='object')throw Error('invalid_response');return remember(cache,url,data.data);}
-  async function validatePdf(url,signal){const hit=recalled(validatedPdfs,url);if(hit)return hit;const result=await request(url,signal,8_000_000,'pdf');if(new TextDecoder().decode(result.body.subarray(0,5))!=='%PDF-')throw Error('invalid_pdf');return remember(validatedPdfs,url,result.url);}
+  async function document(url,signal){
+    const hit=recalled(documents,url);if(hit)return hit;
+    const result=await request(url,signal,20_000_000,'pdf');
+    if(new TextDecoder().decode(result.body.subarray(0,5))!=='%PDF-')throw Error('invalid_pdf');
+    const text=await pdfTextImpl(result.body,{signal,timeoutMs:6000,maxBytes:20_000_000});
+    if(typeof text!=='string'||text.length>2_000_000)throw Error('invalid_pdf_text');
+    if(documents.size>=16)documents.delete(documents.keys().next().value);
+    return remember(documents,url,{url:result.url,text});
+  }
   return async function enrich({brandId,device={},model={},signal,onPartial}={}) {
     const base={providerVersion:PROVIDER_VERSION,fields:{},sources:[],resources:[]};
     if(brandId!=='lenovo')return {...base,status:'unsupported'};
@@ -129,14 +140,25 @@ export function createLenovoChinaEnricher({fetchImpl=globalThis.fetch,timeoutMs=
     if(!selected)return {...base,status:unavailable?'unavailable':'not_found'};
     const {article,match}=selected;
     const sourceUrl=`${ORIGIN}/detail/${encodeURIComponent(article.knowledgeNo)}`;
-    const scope=`联想中国官方文章的适用型号明确包含 ${match.name}${identity.machineType?'（机器类型 '+identity.machineType+'）':''}。共享指南仅建立手册关联，未据此推断插槽数量、主板布局或导热用料。`;
+    const scope=`联想中国官方文章的适用型号明确包含 ${match.name}${identity.machineType?'（机器类型 '+identity.machineType+'）':''}。共享指南的规格仍需核对 PDF 适用型号表和配置条件。`;
     const title=/维修|维护|硬件维护|\b(?:service|maintenance)\b/i.test(article.title)?'联想官方维修手册':/设置|setup/i.test(article.title)?'联想官方设置指南':'联想官方用户指南';
     const result={...base,status:'enriched',sources:[{title:'联想中国官方知识库',url:sourceUrl,scope,evidenceLevel:'official_specification'}],
       resources:[{title:title+'入口',url:sourceUrl,kind:'manual',scope}]};
     // Keep the verified article if the PDF download outlasts the caller's budget.
     try { onPartial?.(result); } catch {}
     const pdf=pdfLinks(article.content)[0];
-    if(pdf)try {const url=await validatePdf(pdf,signal);result.resources=[{title,url,kind:'manual',scope}];}catch{/* The verified public article remains a usable manual entry. */}
+    if(pdf)try {
+      const doc=await document(pdf,signal);
+      result.resources=[{title,url:doc.url,kind:'manual',scope}];
+      const parsed=parseLenovoCnGuideText(doc.text,{machineType:identity.machineType,displayName:match.name,modelCode:device.modelCode});
+      if(parsed.scope&&Object.keys(parsed.fields).length){
+        result.fields=parsed.fields;
+        const evidence=parsed.scope+' 规格表：'+JSON.stringify(parsed.sections);
+        result.sources.push({title:'联想官方指南规格表',url:doc.url,scope:evidence.slice(0,1000),evidenceLevel:'official_specification'});
+        result.resources=[{title:title+'与规格表',url:doc.url,kind:'specification',scope:parsed.scope},
+          {title:title+'入口',url:sourceUrl,kind:'manual',scope}];
+      }
+    }catch{result.status='unavailable';/* Retain the verified article and retry a transient PDF failure. */}
     return result;
   };
 }

@@ -1,0 +1,80 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {INDEX_URL,createLenovoRepairDocsEnricher,parseRepairCdnBody,parseRepairIndex,parseRepairManual,officialRepairUrl} from '../enrichment/lenovo-repair-docs.mjs';
+
+const wrap=body=>'window.cdnData = window.cdnData ||{};Object.assign(window.cdnData,'+JSON.stringify({body,updated:'1'})+')';
+const index='<h4><a href="https://support.lenovo.com/us/en/solutions/ht111111">Fixture Book 14 Gen 6+ (FX01)</a></h4>';
+const docUrl='https://download.lenovo.com/consumer/mobiles_pub/fixture_hmm.pdf';
+const article='<h2>Fixture Book 14 Gen 6+</h2><a href="'+docUrl+'">Hardware Maintenance Manual (HMM)</a>';
+function hmm({mt='FX99',area='a',material='7958-SP',platform='Fixture Book 14 G6+ AHP'}={}){return `Hardware Maintenance Manual\nAbout this manual\nThis manual contains service and reference information for the following Lenovo products.\nModel name               Machine type (MT)\nFixture Book 14 G6+ AHP   ${mt}\nFixture Book 14 G6+ IMH   FX01\nImportant:\nFollow the instructions.\fType, quantity, and areas of thermal interface materials application on\nthe heat sink (${platform}, UMA)\nThe table and figure below provide information on the type and quantity of thermal interface materials.\n Area                     Type                    Quantity\n ${area}                        ${material}                 0.16 g, 20 mm x 14 mm x 0.2 mm\n\n28 Hardware Maintenance Manual\fFigure 3. Areas on the heat sink where thermal interface materials should be applied\n`;}
+const request={brandId:'lenovo',device:{machineType:'FX99',modelCode:'FX99000ABC',displayName:'Fixture Book 14 G6+ AHP'}};
+function setup({text=hmm(),indexBody=index,articleBody=article,pdfResponse=()=>new Response('%PDF-fixture')}={}){
+  const calls=[];
+  const enrich=createLenovoRepairDocsEnricher({pdfTextImpl:async(bytes,options)=>{assert.equal(Buffer.from(bytes).subarray(0,5).toString(),'%PDF-');assert.equal(options.maxBytes,20_000_000);return text;},fetchImpl:async url=>{
+    calls.push(url);
+    if(url===INDEX_URL)return new Response('<script src="/ca/en/api/v4/contents/cdn/ht505031_1.js"></script>');
+    if(url.endsWith('/ht505031_1.js'))return new Response(wrap(indexBody));
+    if(url==='https://support.lenovo.com/us/en/solutions/ht111111')return new Response('<script src="/us/en/api/v4/contents/cdn/ht111111_2.js"></script>');
+    if(url.endsWith('/ht111111_2.js'))return new Response(wrap(articleBody));
+    if(url===docUrl)return pdfResponse();
+    throw Error('Unexpected request: '+url);
+  }});
+  return {enrich,calls};
+}
+
+test('public CDN wrapper is parsed as JSON and executable or malformed variants are rejected',()=>{
+  assert.equal(parseRepairCdnBody(wrap('<h4>Public body</h4>')),'<h4>Public body</h4>');
+  for(const script of [wrap('x')+';alert(1)','Object.assign(window.cdnData,{});','window.cdnData={body:danger()}'])assert.throws(()=>parseRepairCdnBody(script));
+});
+test('repair index reads explicit machine types and actual official article links',()=>{
+  assert.equal(parseRepairIndex(index)[0].machineTypes[0],'FX01');
+  assert.equal(parseRepairIndex('<h4><a href="https://evil.example/solutions/ht111111">Fixture (FX01)</a></h4>').length,0);
+});
+test('manual applicability and scoped thermal table retain exact material codes and PDF page',()=>{
+  const result=parseRepairManual(hmm());
+  assert.deepEqual(result.models[0],{name:'Fixture Book 14 G6+ AHP',machineTypes:['FX99']});
+  assert.equal(result.thermal[0].rows[0].material,'7958-SP');assert.equal(result.thermal[0].page,2);
+  assert.equal(parseRepairManual('Another publication with FX99 mentioned somewhere.').models.length,0);
+});
+test('nearby family candidate is accepted only after exact PDF machine-type verification',async()=>{
+  const {enrich,calls}=setup();const result=await enrich(request);
+  assert.equal(result.status,'enriched');assert.deepEqual(result.fields,{});
+  assert.match(result.resources[0].title,/7958-SP/);assert.equal(result.resources[0].url,docUrl+'#page=2');
+  assert.match(result.sources[0].scope,/未将区域字母自动映射/);assert.equal(calls.length,5);
+  await enrich(request);assert.equal(calls.length,5);
+});
+test('wrong MT or different generation cannot inherit a shared candidate manual or its materials',async()=>{
+  const wrongType=await setup({text:hmm({mt:'FX88'})}).enrich(request);assert.equal(wrongType.status,'not_found');assert.deepEqual(wrongType.resources,[]);
+  const {enrich,calls}=setup({indexBody:index.replace('Gen 6+','Gen 7+')});assert.equal((await enrich(request)).status,'not_found');assert.equal(calls.length,2);
+});
+test('unrelated thermal sections are not copied to an applicable manual platform',async()=>{
+  const result=await setup({text:hmm({platform:'Fixture Book 14 G6+ IMH'})}).enrich(request);
+  assert.equal(result.status,'enriched');assert.doesNotMatch(result.resources[0].title,/7958/);assert.deepEqual(result.fields,{});
+});
+test('blank lines between material rows do not hide a second material or imply one common material',async()=>{
+  const text=hmm().replace('0.2 mm\n\n28','0.2 mm\n\n b                        Different-Paste         0.10 g\n\n28');
+  assert.equal(parseRepairManual(text).thermal[0].rows.length,2);
+  const result=await setup({text}).enrich(request);
+  assert.equal(result.resources[0].title,'联想官方维修手册');assert.deepEqual(result.fields,{});
+});
+test('text without page separators never fabricates a page-one material-table anchor',async()=>{
+  const result=await setup({text:hmm().replace(/\f/g,'\n')}).enrich(request);
+  assert.equal(result.resources[0].url,docUrl);
+});
+test('CPU or GPU fields require literal chip labels and carry a repair-use source',async()=>{
+  const result=await setup({text:hmm({area:'CPU',material:'Fixture-Paste'})}).enrich(request);
+  assert.equal(result.fields.cpuTim,'Fixture-Paste（官方维修用料）');assert.equal(result.fields.gpuTim,undefined);
+  assert.ok(result.sources.some(item=>item.evidenceLevel==='official_repair_reference'));
+});
+test('unsupported brands, conflicts and aborts make no request',async()=>{
+  const {enrich,calls}=setup();
+  assert.equal((await enrich({...request,brandId:'hp'})).status,'unsupported');
+  assert.equal((await enrich({...request,device:{...request.device,machineType:'FX01'}})).status,'not_found');
+  const controller=new AbortController();controller.abort();assert.equal((await enrich({...request,signal:controller.signal})).status,'unavailable');assert.equal(calls.length,0);
+});
+test('actual PDFs must remain on Lenovo hosts and have a valid signature',async()=>{
+  assert.equal(officialRepairUrl('https://download.lenovo.com.evil.test/x.pdf'),null);
+  assert.equal(officialRepairUrl('https://download.lenovo.com/x.pdf?sn=private'),null);
+  const result=await setup({pdfResponse:()=>new Response('<h1>Verification required</h1>')}).enrich(request);
+  assert.notEqual(result.status,'enriched');assert.deepEqual(result.resources,[]);
+});

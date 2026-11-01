@@ -17,7 +17,7 @@ function article(sample,overrides={}){
   return {knowledgeNo:sample.id,title:sample.title,keyWords:[sample.name,sample.mt],
     content:`<h3>适用主机型号</h3><p>${sample.scope}</p><h3>用户手册</h3><a href="${PDF.replaceAll('&','&amp;')}">用户指南 PDF</a>`,...overrides};
 }
-function harness(sample,{detail=article(sample),pdfStatus=200,pdfBytes=Buffer.from('%PDF-1.7\npublic fixture'),rows,headers}={}){
+function harness(sample,{detail=article(sample),pdfStatus=200,pdfBytes=Buffer.from('%PDF-1.7\npublic fixture'),pdfText='',rows,headers}={}){
   const requests=[];
   const fetchImpl=async(input,options)=>{
     const url=new URL(input);requests.push({url,options});
@@ -26,7 +26,7 @@ function harness(sample,{detail=article(sample),pdfStatus=200,pdfBytes=Buffer.fr
     if(url.pathname.endsWith('knowledgeDetails'))return Response.json({code:200,data:detail});
     throw Error('Unexpected public source');
   };
-  return {requests,enrich:createLenovoChinaEnricher({fetchImpl}),input:{brandId:'lenovo',device:{displayName:sample.name,modelCode:sample.code,machineType:sample.mt},model:{}}};
+  return {requests,enrich:createLenovoChinaEnricher({fetchImpl,pdfTextImpl:async()=>pdfText}),input:{brandId:'lenovo',device:{displayName:sample.name,modelCode:sample.code,machineType:sample.mt},model:{}}};
 }
 
 for(const sample of samples)test(`CN manual discovery verifies public applicability across ${sample.name}`,async()=>{
@@ -70,11 +70,21 @@ test('CN rejects a mismatched article response identity',async()=>{
   assert.equal((await enrich(input)).status,'not_found');
 });
 test('CN retains a verified article entry when its PDF is unavailable or not a PDF',async()=>{
-  for(const options of [{pdfStatus:403},{pdfBytes:Buffer.from('<html>Login</html>')},{headers:{'content-length':'9000000','content-type':'application/pdf'}}]){
+  for(const options of [{pdfStatus:403},{pdfBytes:Buffer.from('<html>Login</html>')},{headers:{'content-length':'21000000','content-type':'application/pdf'}}]){
     const sample=samples[0],{enrich,input}=harness(sample,options);const result=await enrich(input);
-    assert.equal(result.status,'enriched');assert.equal(result.resources[0].url,`${ORIGIN}/detail/${sample.id}`);
+    assert.equal(result.status,'unavailable');assert.equal(result.resources[0].url,`${ORIGIN}/detail/${sample.id}`);
     assert.equal(result.resources[0].title,'联想官方用户指南入口');
   }
+});
+
+test('verified Chinese PDF specification tables enrich invariant slots and keep alternatives qualified',async()=>{
+  const sample=samples[0];
+  const pdfText=`关于本指南\n型号名称                         机器类型\nThinkBook 14 G6+ AHP              21LF\nThinkBook 16 G6+ IMH              21LE\n© Lenovo\n规格\n内存\n• 类型：LPDDR5X 或 DDR5\n• 插槽数：0 或 2\n存储设备\n• 类型：SSD\n• 插槽类型：M.2（2242 或 2280）\n• 插槽数：2\n• 接口：PCIe Gen4 x4 或 PCIe Gen5 x4\n运行环境\n`;
+  const {enrich,input}=harness(sample,{pdfText});const result=await enrich(input);
+  assert.equal(result.status,'enriched');assert.equal(result.fields.ssdSlotsTotal,2);
+  assert.equal(result.fields.memorySlotsTotal,undefined);assert.match(result.fields.ssdType,/4\.0 x4 或 5\.0 x4（依配置）/);
+  assert.ok(result.resources.some(item=>item.kind==='specification'&&item.url===PDF));
+  assert.ok(result.sources.some(item=>item.url===PDF&&item.evidenceLevel==='official_specification'));
 });
 test('CN reads at most two relevant articles and validates one actual PDF',async()=>{
   const sample=samples[0],rows=Array.from({length:12},(_,i)=>({knowledgeNo:'candidate-'+i,title:sample.title,digest:sample.scope}));

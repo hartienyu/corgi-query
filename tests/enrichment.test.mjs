@@ -58,10 +58,10 @@ test('a failed document provider preserves completed thermal and specification r
   const partials=[];
   const enrich=createRepairEnricher({thermal:async()=>({status:'enriched',fields:{cpuTim:'Fixture paste'},sources:[]}),
     specifications:async()=>({status:'enriched',fields:{ssdSlotsTotal:2,ssdType:'M.2 2280 PCIe 4.0 x4'},resources:[],sources:[]}),
-    manuals:async()=>{throw Error('Official directory temporarily unavailable');},china:async()=>({status:'not_found'})});
+    manuals:async()=>{throw Error('Official directory temporarily unavailable');},china:async()=>({status:'not_found'}),repairDocs:async()=>({status:'not_found'})});
   const result=await enrich({brandId:'lenovo',device:{},onPartial:value=>partials.push(value)});
   assert.equal(result.status,'unavailable');assert.equal(result.fields.cpuTim,'Fixture paste');assert.equal(result.fields.ssdSlotsTotal,2);
-  assert.equal(partials.length,4);assert.equal(partials.at(-1).fields.ssdSlotsTotal,2);
+  assert.equal(partials.length,5);assert.equal(partials.at(-1).fields.ssdSlotsTotal,2);
 });
 
 test('China-only platforms fall back by public model identity while a known manual skips the China search',async()=>{
@@ -78,6 +78,21 @@ test('bare four-character Lenovo machine type resolves thermal fields without a 
   const enrich=createLenovoThermalEnricher({fetchImpl:async()=>response(page([['Fixture','FX01','Standard']]))});
   const result=await enrich({brandId:'lenovo',device:{modelCode:'FX01'}});
   assert.equal(result.status,'enriched');assert.match(result.fields.cpuTim,/标准导热膏/);
+});
+
+test('an existing manual entry still permits missing guide specifications and China search is shared',async()=>{
+  let calls=0;
+  const enrich=createRepairEnricher({specifications:async()=>({status:'not_found'}),manuals:async()=>({status:'not_found'}),
+    china:async()=>{calls++;return {status:'enriched',fields:{ssdSlotsTotal:2,ssdType:'M.2 2242 或 2280；PCIe 4.0 x4 或 5.0 x4（依配置）'},resources:[]};}});
+  const result=await enrich({brandId:'lenovo',model:{resources:[{kind:'manual',url:'https://iknow.lenovo.com.cn/detail/123'}]},missing:['ssdSlotsTotal','ssdType','manual']});
+  assert.equal(calls,1);assert.equal(result.fields.ssdSlotsTotal,2);assert.match(result.fields.ssdType,/PCIe/);
+});
+
+test('a precise primary specification is retained when a later shared guide supplies a wider alternative',async()=>{
+  const enrich=createRepairEnricher({specifications:async()=>({status:'enriched',fields:{ssdType:'M.2 2280 PCIe 4.0 x4'},resources:[]}),
+    china:async()=>({status:'enriched',fields:{ssdSlotsTotal:2,ssdType:'M.2 2242 或 2280；PCIe 4.0 x4 或 5.0 x4（依配置）'}})});
+  const result=await enrich({brandId:'lenovo',missing:['ssdSlotsTotal','ssdType']});
+  assert.equal(result.fields.ssdSlotsTotal,2);assert.equal(result.fields.ssdType,'M.2 2280 PCIe 4.0 x4');
 });
 
 test('China fallback starts before a slow specification finishes and preserves a verified article when PDF work aborts',async()=>{
