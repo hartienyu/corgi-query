@@ -6,14 +6,15 @@ import { createReadStream } from 'node:fs';
 import { createHmac, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { identify as identifyManufacturer } from './providers/index.mjs';
+import { warrantyChannel, lookupFailure } from './providers/warranty-channels.mjs';
 import { enrich as enrichRepairModel, ENRICHMENT_VERSION } from './enrichment/index.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const defaults = [
   ['asus', '华硕 / ROG'], ['lenovo', '联想'], ['dell', '戴尔 / 外星人'],
   ['hp', '惠普'], ['apple', '苹果 / Apple'], ['acer', '宏碁'], ['msi', '微星'], ['xiaomi', '小米 / REDMI'],
-  ['mechrevo', '机械革命'], ['gigabyte', '技嘉'], ['other', '其他品牌']
-].map(([id, name]) => ({ id, name, warrantyUrl: id === 'apple' ? 'https://checkcoverage.apple.com/?locale=zh_CN' : null }));
+  ['mechrevo', '机械革命'], ['gigabyte', '技嘉'], ['razer', '雷蛇 / Razer'], ['other', '其他品牌']
+].map(([id, name]) => ({ id, name, warrantyUrl: warrantyChannel(id).url, warrantyLookup: warrantyChannel(id).mode }));
 const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.ico': 'image/x-icon' };
 const modelIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}$/;
 
@@ -797,8 +798,7 @@ export async function createApp(options = {}) {
             if (model?.brandId !== match.brandId) model = null;
             if (model) return json(res, 200, { status: 'matched', brandId: model.brandId, model, warranty, matchMethod: 'registered' });
           }
-          const status = resolved?.status === 'not_found' ? 'not_found' : resolved?.status === 'not_configured' ? 'not_configured' : 'provider_unavailable';
-          const message = status === 'not_found' ? '厂商未查到此序列号，请核对输入。' : status === 'not_configured' ? '该品牌的序列号与保修查询尚未接通。' : '厂商查询暂时不可用，请稍后重试。';
+          const {status,message} = lookupFailure(brandId,resolved);
           return json(res, 200, { status, brandId, brandCandidates, warrantyUrl: brands.find(item => item.id === brandId)?.warrantyUrl, message });
         }
         if (req.method === 'GET' && pathname === '/api/models') {

@@ -165,6 +165,34 @@ test('brand candidates never substitute a manual model choice for manufacturer i
   assertNoSerial(selected.body);
 });
 
+test('Razer and every known brand have an official destination without conflating automatic warranty support', async t => {
+  const f = await fixture(t);
+  const {body:{brands}} = await f.get('/api/config');
+  assert.ok(brands.find(b=>b.id === 'razer' && b.name.includes('Razer')));
+  for (const brand of brands.filter(b=>b.id !== 'other')) assert.ok(brand.warrantyUrl?.startsWith('https://'),brand.id);
+  assert.equal(brands.find(b=>b.id === 'gigabyte').warrantyLookup,'testing');
+  assert.equal(brands.find(b=>b.id === 'hp').warrantyLookup,'identity_only');
+  assert.equal(brands.find(b=>b.id === 'dell').warrantyLookup,'authorization_required');
+  const result = await f.post('/api/identify',{serialNumber:'CQRAZER00000001',brandId:'razer'});
+  assert.equal(result.body.status,'not_configured');
+  assert.match(result.body.warrantyUrl,/^https:\/\/mysupport\.razer\.com\//);
+  assert.match(result.body.message,/官网/);
+  assert.ok(!result.body.message.includes('未查到'));
+  assertNoSerial(result.body,['CQRAZER00000001']);
+});
+
+test('authorization and verification failures remain distinct from an OEM not_found result', async t => {
+  for (const [brandId,reasonCode,fragment] of [['dell','api_authorization_required','TechDirect'],['hp','verification_required','验证'],
+    ['hp','oem_product_number_required','产品编号'],['gigabyte','oem_rate_limited','繁忙']]) {
+    const f = await fixture(t,{resolver:async()=>({status:'unavailable',reasonCode})});
+    const result = await f.post('/api/identify',{serialNumber:'CQTEST1234567',brandId});
+    assert.equal(result.body.status,'provider_unavailable');
+    assert.ok(result.body.message.includes(fragment));
+    assert.ok(!result.body.message.includes('未查到'));
+    assertNoSerial(result.body,['CQTEST1234567']);
+  }
+});
+
 test('only a registered fingerprint matches and an incompatible selected brand cannot use that mapping', async t => {
   const f = await fixture(t);
   await f.register();

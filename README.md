@@ -41,7 +41,7 @@ npm run check:privacy
 
 `sources` 和 `resources` 中每条资料可包含 `title`、HTTPS `url`、`kind`、`timestamp`、`reviewedAt` 和 `scope`；`images` 包含 `kind`、HTTPS `url`、`caption`。配图类别为 `screws`、`cables`、`battery`、`thermal`。只使用具备展示权限的资料。
 
-品牌 ID：`asus`、`lenovo`、`dell`、`hp`、`acer`、`msi`、`xiaomi`、`mechrevo`、`gigabyte`、`other`。
+品牌 ID：`asus`、`lenovo`、`dell`、`hp`、`apple`、`acer`、`msi`、`xiaomi`、`mechrevo`、`gigabyte`、`razer`、`other`。
 
 ## 序列号识别边界
 
@@ -49,7 +49,9 @@ npm run check:privacy
 
 内置 `providers/lenovo.mjs` 接入联想大陆支持网站公开使用的型号、保修和出厂配置查询路径。三项查询并行，配置行必须与已验证的完整机器型号一致。只展示已安装的 CPU、GPU、内存、存储，以及明确返回的内存接口总数；容量或硬盘接口数不能推算 SSD 槽数。出厂配置不代表用户升级后的现状。
 
-`providers/hp.mjs` 使用惠普官网的匿名序列号身份查询，校验返回序列号，按准确产品编号匹配资料。型号查询成功不代表保修日期也已取得：惠普保修日期请求需要官网验证时，保留已识别型号，显示“保修：官网查看”，不编造日期。其他品牌未取得可用渠道时返回 `not_configured`。这些公开网站路径不是厂商承诺稳定的第三方 API，发生变动时需要维护；失败、验证页和限流不伪装成匹配。
+`providers/hp.mjs` 使用惠普官网的匿名序列号身份查询，校验返回序列号，按准确产品编号匹配资料。型号查询成功不代表保修日期也已取得：惠普保修日期请求需要官网验证时，保留已识别型号，显示“保修：官网查看”，不编造日期。技嘉新增公开快速保修查询适配器，已验证匿名未找到响应，仍待有效实机成功验收。戴尔新增正式 TechDirect API 适配器，需要厂商批准并配置私有环境凭据；没有授权时不发请求。其他品牌保留官方入口，未取得可用渠道时返回 `not_configured`。这些公开网站路径不是厂商承诺稳定的第三方 API，发生变动时需要维护；失败、验证页和限流不伪装成匹配。
+
+完整的逐品牌情况、官方入口和申请条件见 [厂商保修接入说明](docs/warranty-channels.md)。雷蛇已加入品牌与独立维护的官方型号目录，目录条目不表示已取得材料或自动保修日期。
 
 可使用私有环境变量 `RESOLVER_MODULE` 指向自建接入模块，导出异步 `identify({serialNumber, brandId, signal})`，返回 `{device, warranty}` 或明确的失败状态。`device` 包含 `displayName`、`modelCode`、可选 `machineType`、不含序列号的 `productUrl`；也可返回严格核实后的 `modelId`。`warranty` 包含硬件保修状态和起止日期，以及分别标记 `base`、`extension`、`service` 的服务条目。软件咨询有效期不得充当硬件保修截止日期。
 
