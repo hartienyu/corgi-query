@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { identify as identifyManufacturer } from './providers/index.mjs';
 import { warrantyChannel, lookupFailure } from './providers/warranty-channels.mjs';
 import { enrich as enrichRepairModel, ENRICHMENT_VERSION } from './enrichment/index.mjs';
+import {createDataAccess,DataAccessError,contributionGuide,dataHash} from './data-access.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const defaults = [
@@ -100,6 +101,21 @@ function publicModel(value, brands) {
 function providerText(value, serial, maximum = 180) {
   const text = cleanText(value, maximum);
   return text && (!serial || !text.toUpperCase().includes(serial)) ? text : null;
+}
+
+// Research exports retain complete original evidence rather than the compact
+// text limits used by the public result cards. Runtime facts fill missing items.
+function researchProjection(available,stored={}) {
+  const result={...available,...stored};
+  for(const [key,value] of Object.entries(available)) if(stored[key]===undefined||stored[key]===null||stored[key]==='') result[key]=value;
+  for(const key of ['sources','resources','images']) {
+    const seen=new Set();
+    result[key]=[...(Array.isArray(stored[key])?stored[key]:[]),...(available[key]||[])].filter(item=>{
+      const identity=JSON.stringify([item?.url,item?.kind,item?.scope,item?.evidenceLevel]);
+      if(seen.has(identity))return false;seen.add(identity);return true;
+    });
+  }
+  return result;
 }
 
 function providerUrl(value, serial) {
@@ -488,6 +504,7 @@ export async function createApp(options = {}) {
     serialIndex: options.serialIndexPath || process.env.SERIAL_INDEX_PATH || path.join(dataDir, 'serial-index.json')
   };
   const origin = options.origin || process.env.APP_ORIGIN || null;
+  const dataAccess = createDataAccess({dataDir,publicKeyPath:options.contributorPublicKeyPath || process.env.CONTRIBUTOR_PUBLIC_KEY_PATH || path.join(dataDir,'contributor.pub'),audience:origin?new URL(origin).origin:null});
   const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === 'true';
   let resolver = options.resolver || null;
   if (!resolver && process.env.RESOLVER_MODULE) { const extension = await import(pathToFileURL(path.resolve(process.env.RESOLVER_MODULE)).href); resolver = extension.identify; }
@@ -521,15 +538,24 @@ export async function createApp(options = {}) {
     const signature = (await Promise.all([configPaths.providers, configPaths.catalog].map(async file => {
       try { const info = await stat(file); return `${info.mtimeMs}:${info.ctimeMs}:${info.size}`; }
       catch (error) { if (error.code === 'ENOENT') return 'missing'; throw error; }
-    }))).join('|');
+    }))).join('|')+'|contributions:'+dataAccess.version();
     if (!cachedConfig || signature !== cachedSignature) {
       const [overrides, catalog] = await Promise.all([jsonFile(configPaths.providers, {}), jsonFile(configPaths.catalog, { models: [] })]);
       const brands = defaults.map(brand => ({ ...brand, warrantyUrl: safeUrl(overrides.brands?.find(b => b.id === brand.id)?.warrantyUrl) || brand.warrantyUrl }));
-      const models = (Array.isArray(catalog.models) ? catalog.models : []).map(model => publicModel(model, brands)).filter(Boolean);
+      const rawModels=(Array.isArray(catalog.models)?catalog.models:[]).map(model=>({...model}));
+      const byId=new Map(rawModels.map(model=>[model.id,model]));
+      for(const overlay of dataAccess.models()) {
+        const base=byId.get(overlay.id);
+        if(base) {
+          const identity=Object.fromEntries(['id','brandId','displayName','modelCode','manufacturerSku','machineTypes','year','configurationScope'].filter(k=>base[k]!==undefined).map(k=>[k,base[k]]));
+          Object.assign(base,overlay,identity);
+        } else {rawModels.push(overlay);byId.set(overlay.id,overlay);}
+      }
+      const models = rawModels.map(model => publicModel(model, brands)).filter(Boolean);
       const hints = new Map((Array.isArray(catalog.models) ? catalog.models : []).filter(item => item && typeof item.id === 'string').map(item => [item.id,
         Object.fromEntries(['manufacturerProductId','manufacturerProductKey','productLine','hpSupportModelId','hpSupportSeriesId']
           .map(key => [key,cleanText(typeof item[key] === 'number' ? String(item[key]) : item[key],160)]).filter(([,value]) => value))]));
-      cachedConfig = { brands, models, hints }; cachedSignature = signature;
+      cachedConfig = { brands, models, hints, rawById:new Map(rawModels.map(model=>[model.id,model])) }; cachedSignature = signature;
     }
     if (!publicIndex || cachedMetadataVersion !== metadataVersion || publicIndex.config !== cachedConfig) {
       const {brands, models:catalogModels} = cachedConfig;
@@ -744,6 +770,38 @@ export async function createApp(options = {}) {
         const index = await config();
         const { brands, models } = index;
         if (req.method === 'GET' && pathname === '/api/config') return json(res, 200, { brands, catalogCount: models.length });
+        if(req.method==='GET' && pathname==='/api/data/info') return json(res,200,dataAccess.info());
+        if(req.method==='GET' && pathname==='/api/data/export') {
+          limit(req,'data-export',20);
+          const raw=await jsonFile(configPaths.catalog,{models:[]});
+          const rawById=new Map((Array.isArray(raw.models)?raw.models:[]).map(m=>[m.id,m]));
+          const overlays=new Map(dataAccess.models().map(m=>[m.id,m]));
+          const exported=models.map(m=>researchProjection(resolveModel(m.id,index),{...rawById.get(m.id),...overlays.get(m.id)}));
+          const revision=dataHash(JSON.stringify(exported));
+          return json(res,200,{format:'corgi-query-database-v1',exportedAt:new Date().toISOString(),revision,
+            counts:{models:exported.length,staticCatalog:Array.isArray(raw.models)?raw.models.length:0,contributedRecords:overlays.size},
+            privacy:'Public model research only; no serials, warranty results, comments, credentials or authentication state.',
+            contribution:contributionGuide,models:exported});
+        }
+        if(req.method==='POST' && ['/api/data/preview','/api/data/push'].includes(pathname)) {
+          limit(req,'data-write',30);
+          if(!String(req.headers['content-type']||'').toLowerCase().startsWith('application/json')) throw new PublicError(415,'请使用 JSON 请求');
+          const preview=pathname.endsWith('/preview');
+          const authorization=dataAccess.beginAuthorization(req.headers,preview?'preview':'push');
+          const chunks=[];let length=0;
+          for await(const chunk of req) {length+=chunk.length;if(length>8*1024*1024) throw new PublicError(413,'单批资料不能超过 8 MB');chunks.push(chunk);}
+          const body=Buffer.concat(chunks);
+          const actor=dataAccess.finishAuthorization(authorization,body);
+          let payload;try {payload=JSON.parse(body.toString('utf8'));}catch{throw new PublicError(400,'资料 JSON 无效');}
+          // Re-read after the body arrives so two clients cannot correct the same
+          // old value using a stale pre-upload view of contribution state.
+          const currentIndex=await config();
+          const contributed=new Map(dataAccess.models().map(row=>[row.id,row]));
+          const current=new Map(currentIndex.models.map(m=>[m.id,researchProjection(resolveModel(m.id,currentIndex),{
+            ...currentIndex.config.rawById.get(m.id),...contributed.get(m.id)})]));
+          const result=dataAccess.submit({payload,body,actor,preview,current,brands:new Set(brands.map(b=>b.id))});
+          return json(res,200,result);
+        }
         if (req.method === 'POST' && pathname === '/api/identify') {
           limit(req, 'identify', 50);
           const body = await readJson(req);
@@ -880,7 +938,7 @@ export async function createApp(options = {}) {
       stream.pipe(res);
     } catch (error) {
       if (res.headersSent) return res.destroy();
-      const status = error instanceof PublicError ? error.status : 500;
+      const status = error instanceof PublicError || error instanceof DataAccessError ? error.status : 500;
       if (status === 429) res.setHeader('Retry-After', '60');
       json(res, status, { error: status === 500 ? '服务暂时不可用，请稍后重试' : error.message });
     }
@@ -894,7 +952,7 @@ export async function createApp(options = {}) {
     const jobs = [...enrichmentInflight.values()];
     for (const job of jobs) job.cancel?.();
     await Promise.allSettled(jobs.map(job => job.promise));
-    db.close();
+    dataAccess.close();db.close();
   } };
 }
 

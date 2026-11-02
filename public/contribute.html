@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>资料上传 · 柯基查询</title><link rel="stylesheet" href="/contribute.css?v=2"><script src="/contribute.js?v=2" defer></script></head>
+<body><main>
+  <header><a href="/">柯基查询</a><span>资料上传</span></header>
+  <p>下载现有资料，按 JSON 内的提交格式补充来源，再检查并提交更新。</p>
+  <a class="download" href="/api/data/export" download="当前资料库.json">下载当前资料库 JSON ↓</a>
+  <p id="access-status" role="status">正在读取上传入口…</p>
+  <form id="contribution-form">
+    <label for="key-file">专用私钥<input id="key-file" type="file" accept=".key,.pem,.txt"></label>
+    <small>私钥在浏览器内签名，不会发送给服务器。</small>
+    <details><summary>或粘贴私钥</summary><label for="key-text">OpenSSH 私钥<textarea id="key-text" rows="4" autocomplete="off" spellcheck="false" placeholder="仅在此页面本地读取，读取成功后清空"></textarea></label><button id="read-key-button" type="button">读取密钥</button></details>
+    <label for="update-file">资料更新 JSON<input id="update-file" type="file" accept=".json,application/json"></label>
+    <small>每批最多 500 个型号、8 MB。修正已有值时需填写 expected。</small>
+    <details><summary>或粘贴资料更新 JSON</summary><label for="update-text">资料更新 JSON 内容<textarea id="update-text" rows="8" spellcheck="false" placeholder="粘贴 AI 返回的更新 JSON"></textarea></label></details>
+    <div class="actions"><button id="preview-button" type="button" disabled>检查更新</button><button id="push-button" type="submit" disabled>提交资料</button></div>
+  </form>
+  <pre id="result" role="status" aria-live="polite"></pre>
+</main></body></html>
