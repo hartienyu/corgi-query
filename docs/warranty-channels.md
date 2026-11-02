@@ -5,7 +5,7 @@
 | 品牌 | 本站自动查询情况 | 官方入口与限制 |
 | --- | --- | --- |
 | 联想 | 已接通型号、保修日期、出厂配置 | [大陆支持官网](https://newsupport.lenovo.com.cn/guardeploySearch.html)，公开网站接口可能变动 |
-| 技嘉 | 新增匿名查询适配器，等待有效实机成功验收 | [快速保修查询](https://www.gigabyte.cn/Support/Consumer/Warranty/Check)，官方明确无需注册或登录；已验证匿名请求可返回 `status:0,data:null`，尚未用有效序列号验证正向结果 |
+| 技嘉 | 试接适配器已实现；服务器访问返回 HTTP 403，当前回退官网 | [快速保修查询](https://www.gigabyte.cn/Support/Consumer/Warranty/Check)，官方明确无需注册或登录；其他访问环境曾返回 `status:0,data:null`，不能据此认定服务器已接通 |
 | 惠普 | 已接通型号；未自动取得保修日期 | [官方保修页](https://support.hp.com/cn-zh/check-warranty)，已测试的保修请求要求官网验证 |
 | 戴尔 / 外星人 | 正式 API 适配器已实现，未配置授权 | [官方保修页](https://www.dell.com/support/contractservices/zh-cn/)；需 TechDirect 审核并开通 Warranty Management API，未获密钥时不发请求 |
 | 华硕 / ROG | 官方页面查询 | [保修查询](https://www.asus.com.cn/support/warranty-status-inquiry/)，当前网页调用 reCAPTCHA Enterprise |
@@ -30,6 +30,6 @@
 
 ## 验收和回退
 
-技嘉新增适配器按当前官方客户端字段 `productName`、`snCode`、`warrantyEndDate` 解析，并核对原始序列号。官方只返回到期日时，本站不推算开始日期。日期按官方客户端使用的 UTC+8 保修日结束计算。真实成功响应仍待验收；合成测试验证解析及异常处理，不替代实机验证。
+技嘉新增适配器按当前官方客户端字段 `productName`、`snCode`、`warrantyEndDate` 解析，并核对原始序列号。官方只返回到期日时，本站不推算开始日期。日期按官方客户端使用的 UTC+8 保修日结束计算。服务器环境分别核对大陆和全球官方入口均返回 HTTP 403，不能算自动接通；真实成功响应仍待验收。合成测试验证解析及异常处理，不替代实机验证。
 
 厂商验证码、限流、拒绝访问和授权不足均不返回“没有这台电脑”或“已过保”。失败时保留输入，展示对应原因和官方新标签页入口。厂商查询不会因为增加本地型号条目而自动获得保修能力。所有原始序列号仅供本次请求使用，不写入型号资料或应用日志。
