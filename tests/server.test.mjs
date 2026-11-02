@@ -486,7 +486,7 @@ test('verified device graphics types improve only that response and explicit dis
   });
 });
 
-test('explicit official Lenovo RAM slot counts improve only this device response, including zero, without leaking configuration to enrichers or persistence', async t=>{
+test('explicit official Lenovo RAM slot counts remain available by model after restart, scoped to OEM identity and without saving device configuration', async t=>{
   for (const count of [0,2]) await t.test(String(count),async sub=>{
     const requests=[];
     const f=await fixture(sub,{resolver:async()=>({device:{displayName:'Fixture explicit RAM device',modelCode:`FXC${count}000AAA`,machineType:`FXC${count}`,
@@ -496,14 +496,52 @@ test('explicit official Lenovo RAM slot counts improve only this device response
     assert.equal(response.model.memorySlotsTotal,count);
     assert.ok(response.model.sources.some(source=>source.url==='https://newsupport.lenovo.com.cn/deviceDeploy.html'));
     assert.ok(requests.every(input=>!JSON.stringify(input).includes('16GB')));
+    await f.reopen();
     const detail=(await f.get(`/api/models/${response.model.id}`)).body.model;
-    assert.equal(detail.memorySlotsTotal,null,'Per-device configuration must not become a general platform fact');
+    assert.equal(detail.memorySlotsTotal,count,'An explicit official physical slot count is reusable from the model page');
+    assert.match(detail.memorySlotsScope,new RegExp(`FXC${count}000AAA`));
+    assert.ok(detail.sources.some(source=>source.url==='https://newsupport.lenovo.com.cn/deviceDeploy.html'));
+    assertNoSerial(detail);
+    assert.equal(storedRows(f.dataDir,'SELECT memory_slots_total FROM model_configuration_facts')[0].memory_slots_total,count);
     assert.ok(storedRows(f.dataDir,'SELECT fields_json FROM model_enrichments').every(row=>!Object.hasOwn(JSON.parse(row.fields_json),'memorySlotsTotal')));
   });
   const f=await fixture(t,{resolver:async()=>({device:{displayName:'Fixture existing zero RAM platform',modelCode:'FXCZ000AAA',machineType:'FXCZ',
     configuration:{memorySlotsTotal:2,sourceUrl:'https://newsupport.lenovo.com.cn/deviceDeploy.html'}}})});
   await f.setModels([{id:modelC,brandId:'lenovo',modelCode:'FXCZ000AAA',displayName:'Fixture local no-RAM-slot platform',memorySlotsTotal:0}]);
   assert.equal((await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body.model.memorySlotsTotal,0);
+});
+
+test('catalog pages reuse only consistent observed slot counts and keep SKU conflicts separate from platform specifications', async t=>{
+  let sku='FXOBS001',count=2;
+  const f=await fixture(t,{resolver:async()=>({device:{displayName:'Fixture observed variant',modelCode:'Fixture Observed Platform',
+    manufacturerSku:sku,machineType:'FXOB',configuration:{memorySlotsTotal:count,sourceUrl:'https://newsupport.lenovo.com.cn/deviceDeploy.html'}}})});
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture Observed Platform',modelCode:'Fixture Observed Platform',machineTypes:['FXOB']}]);
+  const first=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  assert.equal(first.model.id,modelC);
+  let detail=(await f.get(`/api/models/${modelC}`)).body.model;
+  assert.equal(detail.memorySlotsTotal,2);
+  assert.match(detail.memorySlotsScope,/FXOBS001/);
+  sku='FXOBS002';count=1;
+  const second=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  assert.equal(second.device.configuration.memorySlotsTotal,1);
+  detail=(await f.get(`/api/models/${modelC}`)).body.model;
+  assert.equal(detail.memorySlotsTotal,null,'Different SKU observations never become a single platform-wide fact');
+  assert.match(detail.memorySlotsScope,/不同/);
+  assert.equal(storedRows(f.dataDir,'SELECT memory_slots_total FROM model_configuration_facts').length,2);
+  await f.setModels([{id:modelC,brandId:'lenovo',displayName:'Fixture Observed Platform',modelCode:'Fixture Observed Platform',machineTypes:['FXOB'],memorySlotsTotal:0}]);
+  assert.equal((await f.get(`/api/models/${modelC}`)).body.model.memorySlotsTotal,0,'An existing platform specification remains authoritative');
+});
+
+test('Apple is available as a brand with an official warranty entry and brand-filtered model browsing', async t=>{
+  const f=await fixture(t);
+  await f.setModels([{id:'fixture-apple-notebook',brandId:'apple',displayName:'Fixture Apple notebook',modelCode:'FixtureMac1,1',memorySlotsTotal:0}]);
+  const config=(await f.get('/api/config')).body;
+  const brand=config.brands.find(item=>item.id==='apple');
+  assert.equal(brand.name,'苹果 / Apple');
+  assert.equal(new URL(brand.warrantyUrl).hostname,'checkcoverage.apple.com');
+  assert.deepEqual((await f.get('/api/models?brandId=apple')).body.models.map(item=>item.id),['fixture-apple-notebook']);
+  assert.equal((await f.get('/api/models/fixture-apple-notebook')).body.model.memorySlotsTotal,0);
+  assert.equal((await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'apple'})).body.status,'not_configured');
 });
 
 test('installed RAM capacities and nonofficial or serial-bearing configuration URLs never fill repair slot counts', async t=>{

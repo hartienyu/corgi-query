@@ -11,9 +11,9 @@ import { enrich as enrichRepairModel, ENRICHMENT_VERSION } from './enrichment/in
 const root = path.dirname(fileURLToPath(import.meta.url));
 const defaults = [
   ['asus', '华硕 / ROG'], ['lenovo', '联想'], ['dell', '戴尔 / 外星人'],
-  ['hp', '惠普'], ['acer', '宏碁'], ['msi', '微星'], ['xiaomi', '小米 / REDMI'],
+  ['hp', '惠普'], ['apple', '苹果 / Apple'], ['acer', '宏碁'], ['msi', '微星'], ['xiaomi', '小米 / REDMI'],
   ['mechrevo', '机械革命'], ['gigabyte', '技嘉'], ['other', '其他品牌']
-].map(([id, name]) => ({ id, name, warrantyUrl: null }));
+].map(([id, name]) => ({ id, name, warrantyUrl: id === 'apple' ? 'https://checkcoverage.apple.com/?locale=zh_CN' : null }));
 const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.ico': 'image/x-icon' };
 const modelIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}$/;
 
@@ -88,6 +88,7 @@ function publicModel(value, brands) {
     invertedMotherboard: typeof value.invertedMotherboard === 'boolean' ? value.invertedMotherboard : null,
     batteryConnector: connector,
     memorySlotsTotal: slots(value.memorySlotsTotal), ssdSlotsTotal: slots(value.ssdSlotsTotal),
+    memorySlotsScope: null,
     memoryType: cleanText(value.memoryType, 180), ssdType: cleanText(value.ssdType, 240),
     warrantyUrl: safeUrl(value.warrantyUrl) || brands.find(b => b.id === value.brandId)?.warrantyUrl || null,
     sources: links(value.sources), resources: links(value.resources), images,
@@ -131,7 +132,7 @@ const validSlotCount = value => Number.isInteger(value) && value >= 0 && value <
 function missingRepair(model) {
   const resources = model.resources || [];
   return [...repairTextFields.filter(key => !(key === 'gpuTim' && model.gpuType === 'integrated') && !hasMaterial(model[key])),
-    ...(!gpuType(model.gpuType) ? ['gpuType'] : []), ...repairSlotFields.filter(key => !validSlotCount(model[key])),
+    ...(!gpuType(model.gpuType) ? ['gpuType'] : []), ...repairSlotFields.filter(key => !validSlotCount(model[key]) || key === 'memorySlotsTotal' && model.memorySlotsScope),
     ...(!resources.some(item => ['manual','manuals'].includes(item.kind)) ? ['manual'] : []),
     ...(!resources.some(item => item.kind === 'specification') ? ['specification'] : []),
     ...(!resources.some(item => item.kind === 'guide' && communityGuideUrl(item.url)) ? ['guide'] : [])];
@@ -164,7 +165,8 @@ function officialDocumentUrl(value) {
 function mergeRepairFields(model, fields = {}, sources = [], resources = []) {
   model = graphicsProjection(model);
   const added = Object.fromEntries([...repairTextFields.filter(key => !(key === 'gpuTim' && model.gpuType === 'integrated') && !hasMaterial(model[key]) && hasMaterial(fields[key])),
-    ...repairSlotFields.filter(key => !validSlotCount(model[key]) && validSlotCount(fields[key]))].map(key => [key,fields[key]]));
+    ...repairSlotFields.filter(key => (!validSlotCount(model[key]) || key === 'memorySlotsTotal' && model.memorySlotsScope) && validSlotCount(fields[key]))].map(key => [key,fields[key]]));
+  if (Object.hasOwn(added,'memorySlotsTotal')) added.memorySlotsScope = null;
   if (!gpuType(model.gpuType) && gpuType(fields.gpuType)) added.gpuType = fields.gpuType;
   if (!Object.keys(added).length && !resources.length) return model;
   const seen = new Set();
@@ -259,18 +261,21 @@ function specificationCatalogMatch(identity, models, hints, enrichment) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-function configurationMemorySlots(model, configuration, identity) {
-  // Explicit device configuration can improve this response, but must never be
-  // stored as platform-wide repair metadata or sent to the public enrichers.
-  if (identity?.brandId !== 'lenovo' || validSlotCount(model.memorySlotsTotal) || !validSlotCount(configuration?.memorySlotsTotal)) return model;
+function configurationSlotFact(configuration, identity) {
+  // Only an explicitly named physical slot count from the official response is
+  // reusable. Capacity, installed modules and other configuration stay private
+  // to this response. A saved fact remains scoped to its public OEM identity.
+  if (identity?.brandId !== 'lenovo' || !validSlotCount(configuration?.memorySlotsTotal)) return null;
   try {
     const url = new URL(configuration.sourceUrl);
-    if (url.origin !== 'https://newsupport.lenovo.com.cn' || url.pathname !== '/deviceDeploy.html' || url.search || url.hash) return model;
-  } catch { return model; }
-  return {...model,memorySlotsTotal:configuration.memorySlotsTotal,sources:[...model.sources,{
-    title:'联想官方内存插槽数量',url:configuration.sourceUrl,evidenceLevel:'official_specification',
-    scope:`官网配置明确字段：内存接口数量=${configuration.memorySlotsTotal}；机器型号 ${identity.modelCode}。仅用于当前设备显示，不由已装内存容量或条数推算，不写入通用型号资料。`
-  }]};
+    if (url.origin !== 'https://newsupport.lenovo.com.cn' || url.pathname !== '/deviceDeploy.html' || url.search || url.hash) return null;
+  } catch { return null; }
+  return {count:configuration.memorySlotsTotal,sourceUrl:configuration.sourceUrl};
+}
+
+function oemIdentityKey(identity) {
+  return createHash('sha256').update(JSON.stringify([identity.brandId,identity.displayName,
+    identity.modelCode,identity.manufacturerSku,identity.machineType].map(value => value?.toUpperCase() || ''))).digest('hex');
 }
 
 function publicConfiguration(value, serial) {
@@ -374,6 +379,9 @@ export async function createApp(options = {}) {
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS oem_identities_canonical ON oem_identities(canonical_id);
     CREATE INDEX IF NOT EXISTS oem_identities_brand ON oem_identities(brand_id);
+    CREATE TABLE IF NOT EXISTS model_configuration_facts (
+      identity_key TEXT PRIMARY KEY, memory_slots_total INTEGER NOT NULL CHECK(memory_slots_total BETWEEN 0 AND 16),
+      source_url TEXT NOT NULL, checked_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS model_aliases (
       alias_id TEXT NOT NULL, identity_key TEXT NOT NULL, PRIMARY KEY(alias_id, identity_key));
     CREATE INDEX IF NOT EXISTS model_aliases_identity ON model_aliases(identity_key);
@@ -440,6 +448,13 @@ export async function createApp(options = {}) {
   const readIdentities = db.prepare(`SELECT identity_key AS identityKey, brand_id AS brandId, display_name AS displayName,
     model_code AS modelCode, manufacturer_sku AS manufacturerSku, machine_type AS machineType,
     discovered_id AS discoveredId, canonical_id AS canonicalId FROM oem_identities ORDER BY created_at, identity_key`);
+  const saveConfigurationSlots = db.prepare(`INSERT INTO model_configuration_facts(identity_key,memory_slots_total,source_url,checked_at)
+    VALUES (?,?,?,?) ON CONFLICT(identity_key) DO UPDATE SET memory_slots_total=excluded.memory_slots_total,
+    source_url=excluded.source_url,checked_at=excluded.checked_at`);
+  const readConfigurationSlots = db.prepare(`SELECT i.brand_id AS brandId,i.model_code AS modelCode,
+    i.manufacturer_sku AS manufacturerSku,i.machine_type AS machineType,f.memory_slots_total AS count,
+    f.source_url AS sourceUrl,f.checked_at AS checkedAt FROM model_configuration_facts f
+    JOIN oem_identities i ON i.identity_key=f.identity_key WHERE i.canonical_id=?`);
   const readAliasTargets = db.prepare(`SELECT aliases.alias_id AS aliasId, identities.canonical_id AS canonicalId
     FROM model_aliases aliases JOIN oem_identities identities ON identities.identity_key = aliases.identity_key`);
   const updateCanonical = db.prepare('UPDATE oem_identities SET canonical_id = ?, updated_at = ? WHERE identity_key = ?');
@@ -508,7 +523,7 @@ export async function createApp(options = {}) {
     }))).join('|');
     if (!cachedConfig || signature !== cachedSignature) {
       const [overrides, catalog] = await Promise.all([jsonFile(configPaths.providers, {}), jsonFile(configPaths.catalog, { models: [] })]);
-      const brands = defaults.map(brand => ({ ...brand, warrantyUrl: safeUrl(overrides.brands?.find(b => b.id === brand.id)?.warrantyUrl) }));
+      const brands = defaults.map(brand => ({ ...brand, warrantyUrl: safeUrl(overrides.brands?.find(b => b.id === brand.id)?.warrantyUrl) || brand.warrantyUrl }));
       const models = (Array.isArray(catalog.models) ? catalog.models : []).map(model => publicModel(model, brands)).filter(Boolean);
       const hints = new Map((Array.isArray(catalog.models) ? catalog.models : []).filter(item => item && typeof item.id === 'string').map(item => [item.id,
         Object.fromEntries(['manufacturerProductId','manufacturerProductKey','productLine','hpSupportModelId','hpSupportSeriesId']
@@ -547,8 +562,9 @@ export async function createApp(options = {}) {
     return publicIndex;
   }
   function resolveModel(id, index, includeEnrichment = true) {
-    const model = index.catalogModels.some(model => model.id === id) ? index.byId.get(id) : index.byId.get(index.aliases.get(id) || id);
-    if (!model || !includeEnrichment || !missingRepair(model).length) return model;
+    let model = index.catalogModels.some(model => model.id === id) ? index.byId.get(id) : index.byId.get(index.aliases.get(id) || id);
+    if (!model || !includeEnrichment) return model;
+    if (!missingRepair(model).length) return withConfigurationSlots(model);
     // Only expose identity-specific cached data in a generic model page when
     // that exact SKU/full code still identifies this one canonical record.
     const rows = readModelEnrichments.all(model.id).filter(row => row.providerVersion === enrichmentVersion && row.brandId === model.brandId);
@@ -560,8 +576,8 @@ export async function createApp(options = {}) {
       const candidate = candidates[0];
       const target = exactCatalogMatch(candidate,index.catalogModels)?.id || oemModelId(candidate.brandId,candidate.manufacturerSku || candidate.modelCode);
       if (target === model.id) {
-        try { return mergeRepairFields(model,JSON.parse(candidate.fieldsJson),JSON.parse(candidate.sourcesJson),JSON.parse(candidate.resourcesJson)); }
-        catch { return model; }
+        try { return withConfigurationSlots(mergeRepairFields(model,JSON.parse(candidate.fieldsJson),JSON.parse(candidate.sourcesJson),JSON.parse(candidate.resourcesJson))); }
+        catch { return withConfigurationSlots(model); }
       }
     }
     const platform = rows.flatMap(row => {
@@ -570,7 +586,7 @@ export async function createApp(options = {}) {
         return specificationCatalogMatch(row,index.catalogModels,index.config.hints,entry)?.id === model.id ? [entry] : [];
       } catch { return []; }
     });
-    if (!platform.length) return model;
+    if (!platform.length) return withConfigurationSlots(model);
     const fields = {};
     // Only the agreed PSREF specification fields are platform-wide. Thermal
     // values learned for one MT/SKU must not spread to sibling configurations.
@@ -578,8 +594,26 @@ export async function createApp(options = {}) {
       const values = platform.map(entry => entry.fields[key]).filter(value => value !== undefined && value !== null);
       if (values.length && new Set(values).size === 1) fields[key] = values[0];
     }
-    return mergeRepairFields(model,fields,platform.flatMap(entry => entry.sources.filter(source => source.evidenceLevel === 'official_specification')),
-      platform.flatMap(entry => entry.resources.filter(resource => resource.kind !== 'guide')));
+    return withConfigurationSlots(mergeRepairFields(model,fields,platform.flatMap(entry => entry.sources.filter(source => source.evidenceLevel === 'official_specification')),
+      platform.flatMap(entry => entry.resources.filter(resource => resource.kind !== 'guide'))));
+  }
+  function withConfigurationSlots(model) {
+    if (validSlotCount(model.memorySlotsTotal) && !model.memorySlotsScope) return model;
+    if (model.memorySlotsScope) model = {...model,memorySlotsTotal:null,memorySlotsScope:null};
+    const rows = readConfigurationSlots.all(model.id).filter(row => row.brandId === model.brandId &&
+      (!model.manufacturerSku || row.manufacturerSku?.toUpperCase() === model.manufacturerSku.toUpperCase()) &&
+      configurationSlotFact({memorySlotsTotal:row.count,sourceUrl:row.sourceUrl},row));
+    if (!rows.length) return model;
+    const counts = new Set(rows.map(row => row.count));
+    const configurations = [...new Set(rows.map(row => row.manufacturerSku || row.modelCode))].sort();
+    if (counts.size !== 1) return {...model,memorySlotsScope:'已核对配置的内存槽数不同，请按具体配置核对。'};
+    const count = rows[0].count;
+    const scope = `已核对配置：${configurations.slice(0,6).join('、')}${configurations.length > 6 ? '等' : ''}；其他配置未核对。`;
+    return {...model,memorySlotsTotal:count,memorySlotsScope:scope,sources:[{
+      title:'联想官方内存插槽数量',url:rows[0].sourceUrl,evidenceLevel:'official_specification',
+      reviewedAt:rows.map(row => row.checkedAt).sort().at(-1)?.slice(0,10),
+      scope:`官网配置的内存接口数量=${count}。${scope}仅保存明确的物理槽数，不由已装内存数量或容量推算。`
+    },...model.sources].slice(0,20)};
   }
   function cachedEnrichmentByKey(cacheKey) {
     const row = readEnrichment.get(cacheKey);
@@ -670,8 +704,7 @@ export async function createApp(options = {}) {
   }
   function rememberIdentity(identity, canonicalId, productUrl) {
     const discoveredId = oemModelId(identity.brandId, identity.manufacturerSku || identity.modelCode);
-    const identityKey = createHash('sha256').update(JSON.stringify([identity.brandId,identity.displayName,
-      identity.modelCode,identity.manufacturerSku,identity.machineType].map(value => value?.toUpperCase() || ''))).digest('hex');
+    const identityKey = oemIdentityKey(identity);
     const target = canonicalId || discoveredId;
     const now = new Date().toISOString();
     db.exec('BEGIN IMMEDIATE');
@@ -747,7 +780,12 @@ export async function createApp(options = {}) {
           if (model && verifiedIdentity) model = await enrichModel(model,verifiedIdentity,serialNumber);
           if (model && verifiedIdentity) {
             const configuration = publicConfiguration(device.configuration,serialNumber);
-            model = graphicsProjection(configurationMemorySlots(model,configuration,verifiedIdentity),configuration);
+            const fact = configurationSlotFact(configuration,verifiedIdentity);
+            if (fact) {
+              saveConfigurationSlots.run(oemIdentityKey(verifiedIdentity),fact.count,fact.sourceUrl,new Date().toISOString());
+              model = withConfigurationSlots(model);
+            }
+            model = graphicsProjection(model,configuration);
           }
           if (model) return json(res, 200, { status: 'matched', brandId, model,
             device: deviceName && modelCode ? { displayName: deviceName, modelCode, machineType, manufacturerSku,

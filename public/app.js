@@ -4,7 +4,7 @@
   const $ = id => document.getElementById(id);
   const ui = {
     app: $('app'), form: $('search-form'), serial: $('serial-input'), brand: $('brand-select'), query: $('query-button'), message: $('search-message'),
-    picker: $('model-picker'), modelSearch: $('model-search'), pickerMessage: $('picker-message'), modelOptions: $('model-options'), catalogBack: $('catalog-back'),
+    picker: $('model-picker'), pickerTitle: $('model-picker-title'), modelSearch: $('model-search'), pickerMessage: $('picker-message'), modelOptions: $('model-options'), catalogBack: $('catalog-back'),
     lookupHelp: $('lookup-help'), warrantySummary: $('warranty-summary'), warrantyDetails: $('warranty-details'), warrantyCoverages: $('warranty-coverages'),
     result: $('result-view'), modelTitle: $('model-title'), modelSubtitle: $('model-subtitle'), matchLabel: $('match-label'), warranty: $('warranty-link'),
     configuration: $('device-configuration'), configurationLink: $('configuration-link'), slotNote: $('slot-note'),
@@ -104,7 +104,7 @@
       if (typeof previous[key] === 'string' && previous[key].trim()) model[key] = previous[key];
     }
     for (const key of ['memorySlotsTotal','ssdSlotsTotal']) {
-      if (Number.isInteger(previous[key]) && previous[key] >= 0) model[key] = previous[key];
+      if (Number.isInteger(previous[key]) && previous[key] >= 0 && !(key === 'memorySlotsTotal' && previous.memorySlotsScope && !incoming.memorySlotsScope)) model[key] = previous[key];
     }
     if (typeof previous.invertedMotherboard === 'boolean') model.invertedMotherboard = previous.invertedMotherboard;
     if (previous.batteryConnector) model.batteryConnector = previous.batteryConnector;
@@ -203,7 +203,6 @@
     event.preventDefault();
     if (state.queryBusy) return;
     const serial = normalizedSerial();
-    if (!serial) { showMessage('请输入笔记本序列号。', true); ui.serial.focus(); return; }
     resetView();
     const version = state.version;
     setBusy(true); showMessage('');
@@ -211,6 +210,12 @@
       await loadConfig();
       if (version !== state.version) return;
       const explicitBrand = ui.brand.value;
+      if (!serial) {
+        state.brandId = explicitBrand;
+        ui.lookupHelp.hidden = true;
+        await openModelPicker(version,true);
+        return;
+      }
       const candidate = candidateBrand();
       if (!explicitBrand && !candidate) { requestBrand(); return; }
       const controller = new AbortController(); controllers.identify = controller;
@@ -248,25 +253,27 @@
     ui.brand.classList.add('is-error'); ui.brand.setAttribute('aria-invalid', 'true'); ui.brand.focus();
   }
   async function openModelPicker(version, resetSearch = false) {
-    if (version !== state.version || !brandFor(state.brandId)) return;
+    if (version !== state.version || state.brandId && !brandFor(state.brandId)) return;
     stopEnrichmentPolling();
     state.model = null; state.device = null; state.warranty = null; state.matchMode = '';
     closeConnector();
     ui.result.hidden = true; ui.catalogBack.hidden = true; ui.picker.hidden = false;
+    ui.pickerTitle.textContent = state.brandId ? `${brandFor(state.brandId).name}型号资料` : '全部型号资料';
     ui.modelSearch.disabled = false; ui.app.classList.remove('is-home');
     if (resetSearch) ui.modelSearch.value = '';
     await searchModels(ui.modelSearch.value.trim(), version);
   }
   async function searchModels(query, version = state.version) {
-    if (version !== state.version || !state.brandId || ui.picker.hidden) return;
+    if (version !== state.version || ui.picker.hidden) return;
     controllers.models?.abort();
     const controller = new AbortController(); controllers.models = controller;
     const brandId = state.brandId;
     ui.pickerMessage.hidden = false; ui.pickerMessage.textContent = '正在读取型号资料…'; ui.modelOptions.replaceChildren();
     try {
-      const params = new URLSearchParams({ brandId, q: query });
+      const params = new URLSearchParams({ q: query });
+      if (brandId) params.set('brandId',brandId);
       const data = await api(`/api/models?${params}`, {}, controller);
-      const models = Array.isArray(data.models) ? data.models.filter(model => model?.id && model.brandId === brandId) : [];
+      const models = Array.isArray(data.models) ? data.models.filter(model => model?.id && (!brandId || model.brandId === brandId)) : [];
       if (version !== state.version || controller !== controllers.models || controller.signal.aborted || brandId !== state.brandId || ui.picker.hidden) return;
       ui.modelOptions.replaceChildren();
       ui.pickerMessage.textContent = models.length ? '' : query ? '未找到对应型号，可更换关键词。' : '该品牌暂未收录型号资料。';
@@ -276,7 +283,7 @@
         const button = element('button', 'model-option'); button.type = 'button';
         const labels = element('span'); labels.append(element('span', 'model-option-title', model.displayName || model.modelCode || '未命名型号'));
         const alias = model.matchedIdentity;
-        const detail = [alias?.displayName && alias.displayName !== model.displayName ? alias.displayName : '', alias?.modelCode || model.modelCode, model.year].filter(Boolean).join(' · ');
+        const detail = [!brandId ? brandFor(model.brandId)?.name : '', alias?.displayName && alias.displayName !== model.displayName ? alias.displayName : '', alias?.modelCode || model.modelCode, model.year].filter(Boolean).join(' · ');
         if (detail) labels.append(element('span', 'model-option-meta', detail));
         button.append(labels, element('span', 'model-option-arrow', '›'));
         button.addEventListener('click', () => {
@@ -321,7 +328,7 @@
         if (!model?.id) throw new Error('该型号资料暂时不可用。');
       }
       if (version !== state.version) return;
-      state.model = model; state.brandId = model.brandId || state.brandId; state.matchMode = mode;
+      state.model = model; if (mode !== 'catalog') state.brandId = model.brandId || state.brandId; state.matchMode = mode;
       if (mode === 'catalog') { state.device = null; state.warranty = null; }
       ui.picker.hidden = true; ui.lookupHelp.hidden = true; ui.result.hidden = false; ui.catalogBack.hidden = mode !== 'catalog'; ui.app.classList.remove('is-home'); showMessage('');
       state.imageKind = 'screws'; ui.commentText.value = ''; ui.commentMessage.textContent = ''; ui.commentMessage.classList.remove('is-error');
@@ -403,7 +410,8 @@
     ui.battery.textContent = connectorLabel(model.batteryConnector);
     ui.memory.textContent = slotValue(model.memorySlotsTotal ?? configuration?.memorySlotsTotal, model.memoryType); ui.ssd.textContent = slotValue(model.ssdSlotsTotal, model.ssdType);
     const storageConditions = typeof model.ssdType === 'string' ? model.ssdType.split(/[；;]/).filter(part => /互斥|二选一/.test(part)).join('；') : '';
-    ui.slotNote.textContent = storageConditions ? `存储布局：${storageConditions}` : ''; ui.slotNote.hidden = !storageConditions;
+    ui.slotNote.textContent = [model.memorySlotsScope ? `内存：${model.memorySlotsScope}` : '',storageConditions ? `存储布局：${storageConditions}` : ''].filter(Boolean).join(' ');
+    ui.slotNote.hidden = !ui.slotNote.textContent;
     if (!preserveView || JSON.stringify(previous?.batteryConnector) !== JSON.stringify(model.batteryConnector)) renderConnector();
     if (!preserveView || JSON.stringify(previous?.images) !== JSON.stringify(model.images)) renderDiagram();
     renderResources(model);
