@@ -43,7 +43,7 @@ async function boundedJson(response, maximumBytes) {
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 
-export function createHpResolver({ fetchImpl = globalThis.fetch, timeoutMs = 10000, maxResponseBytes = 262144 } = {}) {
+export function createHpResolver({ fetchImpl = globalThis.fetch, timeoutMs = 10000, maxResponseBytes = 262144, enableGlobalFallback = fetchImpl === globalThis.fetch } = {}) {
   return async function identify({ serialNumber, brandId, signal } = {}) {
     if (brandId && brandId !== 'hp') return { status: 'not_configured', reasonCode: 'provider_brand_mismatch' };
     const serial = typeof serialNumber === 'string' ? serialNumber.trim().toUpperCase() : '';
@@ -51,15 +51,34 @@ export function createHpResolver({ fetchImpl = globalThis.fetch, timeoutMs = 100
     if (signal?.aborted) return { status: 'unavailable', reasonCode: 'lookup_aborted' };
     const deadline = AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, 11000)));
     const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    const url = new URL('/wcc-services/searchresult/cn-zh', ORIGIN);
-    // Exact request shape observed in HP's current public Angular client.
-    url.search = new URLSearchParams({ q: serial, context: 'pdp', navigation: 'false', authState: 'anonymous', template: 'WarrantyLanding' });
+    const fetchLocale = async locale => {
+      const url = new URL(`/wcc-services/searchresult/${locale}`, ORIGIN);
+      url.search = new URLSearchParams({ q: serial, context: 'pdp', navigation: 'false', authState: 'anonymous', template: 'WarrantyLanding' });
+      const response = await fetchImpl(url, { signal: requestSignal, redirect: 'error', headers: { Accept: 'application/json' } });
+      if (!response.ok) return { error: [401, 403].includes(response.status) ? 'oem_access_required' : response.status === 429 ? 'oem_rate_limited' : 'oem_http_error' };
+      if (!/application\/json/i.test(response.headers.get('content-type') || '')) return { error: 'oem_response_invalid' };
+      return { payload: await boundedJson(response, Math.max(1024, Math.min(maxResponseBytes, 1048576))) };
+    };
     let payload;
     try {
-      const response = await fetchImpl(url, { signal: requestSignal, redirect: 'error', headers: { Accept: 'application/json' } });
-      if (!response.ok) return { status: 'unavailable', reasonCode: [401, 403].includes(response.status) ? 'oem_access_required' : response.status === 429 ? 'oem_rate_limited' : 'oem_http_error' };
-      if (!/application\/json/i.test(response.headers.get('content-type') || '')) return { status: 'unavailable', reasonCode: 'oem_response_invalid' };
-      payload = await boundedJson(response, Math.max(1024, Math.min(maxResponseBytes, 1048576)));
+      if (enableGlobalFallback) {
+        const cnPromise = fetchLocale('cn-zh');
+        const usPromise = fetchLocale('us-en');
+        usPromise.catch(() => {});
+        const cn = await cnPromise;
+        if (!cn.error && cn.payload?.data?.verifyResponse?.code === 200) {
+          payload = cn.payload;
+        } else {
+          const us = await usPromise;
+          if (!us.error && us.payload?.data?.verifyResponse?.code === 200) payload = us.payload;
+          else if (cn.error) return { status: 'unavailable', reasonCode: cn.error };
+          else payload = cn.payload;
+        }
+      } else {
+        const cn = await fetchLocale('cn-zh');
+        if (cn.error) return { status: 'unavailable', reasonCode: cn.error };
+        payload = cn.payload;
+      }
     } catch (error) {
       return { status: 'unavailable', reasonCode: signal?.aborted ? 'lookup_aborted' : deadline.aborted ? 'oem_timeout' : error.message === 'oem_response_too_large' ? error.message : 'oem_unavailable' };
     }

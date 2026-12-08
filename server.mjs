@@ -2,7 +2,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { mkdir, readFile, realpath, stat, writeFile, chmod } from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
+import { createReadStream, openSync, readSync, closeSync, readFileSync } from 'node:fs';
 import { createHmac, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { identify as identifyManufacturer } from './providers/index.mjs';
@@ -15,7 +15,7 @@ const defaults = [
   ['asus', '华硕 / ROG'], ['lenovo', '联想'], ['dell', '戴尔 / 外星人'],
   ['hp', '惠普'], ['apple', '苹果 / Apple'], ['acer', '宏碁'], ['msi', '微星'], ['xiaomi', '小米 / REDMI'],
   ['mechrevo', '机械革命'], ['gigabyte', '技嘉'], ['razer', '雷蛇 / Razer'], ['other', '其他品牌']
-].map(([id, name]) => ({ id, name, warrantyUrl: warrantyChannel(id).url, warrantyLookup: warrantyChannel(id).mode }));
+].map(([id, name]) => ({ id, name, warrantyUrl: warrantyChannel(id).url, globalWarrantyUrl: warrantyChannel(id).globalUrl || null, warrantyLookup: warrantyChannel(id).mode }));
 const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.ico': 'image/x-icon' };
 const modelIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}$/;
 
@@ -61,6 +61,291 @@ function graphicsProjection(model, configuration = null) {
   return {...model,gpuType:type,gpuTim:material};
 }
 
+let modelStatsCache = null;
+// 目录规模到十万级后，把 141k 条全量公开投影常驻内存要吃掉 200 MB 以上堆内存。
+// 列表/搜索只需要身份字段，详情页一次只看一条，所以启动时只建身份索引 + 字节区间，
+// 需要整条记录时再按区间从目录文件读回来投影。RSS 因此与记录总数基本脱钩。
+function identityRow(value, brands) {
+  if (!value || !modelIdPattern.test(value.id || '') || !brands.some(b => b.id === value.brandId)) return null;
+  return {
+    id: value.id, brandId: value.brandId,
+    displayName: cleanText(value.displayName, 180) || value.id,
+    modelCode: cleanText(value.modelCode, 100), year: Number.isInteger(value.year) ? value.year : null,
+    manufacturerSku: cleanText(value.manufacturerSku, 40),
+    configurationScope: cleanText(value.configurationScope, 600),
+    machineTypes: Array.isArray(value.machineTypes) ? value.machineTypes.filter(v => typeof v === 'string' && /^[A-Z0-9-]{2,40}$/i.test(v)).map(v => v.toUpperCase()).slice(0, 30) : []
+  };
+}
+
+function codeTableProjection(record, codeTable) {
+  if (!record || !codeTable) return record;
+  const memory = Array.isArray(codeTable.memoryType) ? codeTable.memoryType : null;
+  const storage = Array.isArray(codeTable.ssdType) ? codeTable.ssdType : null;
+  if (memory && Number.isInteger(record.mtCode)) record.memoryType = typeof memory[record.mtCode] === 'string' ? memory[record.mtCode] : null;
+  if (storage && Number.isInteger(record.ssdCode)) record.ssdType = typeof storage[record.ssdCode] === 'string' ? storage[record.ssdCode] : null;
+  delete record.mtCode; delete record.ssdCode;
+  return record;
+}
+
+// 从 start（指向 '{' 或 '['）起跳到配对的闭合括号之后；跳过字符串与转义。
+function objectEnd(buffer, start) {
+  const length = buffer.length;
+  let depth = 0; let inString = false; let escaped = false;
+  for (let at = start; at < length; at += 1) {
+    const c = buffer[at];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === 0x5c) escaped = true;
+      else if (c === 0x22) inString = false;
+      continue;
+    }
+    if (c === 0x22) { inString = true; continue; }
+    if (c === 0x7b || c === 0x5b) depth += 1;
+    else if (c === 0x7d || c === 0x5d) { depth -= 1; if (depth === 0) return at + 1; }
+  }
+  return -1;
+}
+
+const HINT_KEYS = ['manufacturerProductId', 'manufacturerProductKey', 'productLine', 'hpSupportModelId', 'hpSupportSeriesId'];
+const EXTRA_KEYS = ['boardUrl', 'boardTitle', 'boardDocuments', 'biosKeys', 'diagnosticCodes', 'boardNumber', 'boardRevision'];
+const CATALOG_INDEX_VERSION = '2';
+
+// 目录到十万级后整份身份数组与查找表会常驻 200 MB 以上堆，
+// 因此落盘到 dataDir/catalog-index.sqlite，启动与查询均按索引按需读取，RSS 压到 ~40-60 MB。
+function openCatalogIndex(catalogFile, indexFile, catalogSignature, brands) {
+  const db = new DatabaseSync(indexFile);
+  db.exec('PRAGMA temp_store=MEMORY;');
+  let fresh = false;
+  try {
+    const hasMeta = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").get();
+    if (hasMeta) {
+      const ver = db.prepare("SELECT v FROM meta WHERE k='ver'").get()?.v;
+      const sig = db.prepare("SELECT v FROM meta WHERE k='sig'").get()?.v;
+      if (ver === CATALOG_INDEX_VERSION && sig === catalogSignature) fresh = true;
+    }
+  } catch { fresh = false; }
+
+  if (!fresh) {
+    db.exec('PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;');
+    db.exec(`
+      DROP TABLE IF EXISTS meta;
+      DROP TABLE IF EXISTS models;
+      DROP TABLE IF EXISTS mts;
+      CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+      CREATE TABLE models (
+        seq INTEGER PRIMARY KEY,
+        id TEXT UNIQUE NOT NULL,
+        brand_id TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        model_code TEXT,
+        year INTEGER,
+        manufacturer_sku TEXT,
+        configuration_scope TEXT,
+        machine_types TEXT NOT NULL,
+        is_sku INTEGER NOT NULL,
+        byte_start INTEGER NOT NULL,
+        byte_end INTEGER NOT NULL,
+        parent_id TEXT,
+        product_key TEXT,
+        hints_json TEXT,
+        extras_json TEXT
+      );
+      CREATE TABLE mts (
+        brand_id TEXT NOT NULL,
+        mt TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        is_sku INTEGER NOT NULL
+      );
+    `);
+    let codes = null;
+    const byBrand = {};
+    let platformCount = 0;
+    let skuCount = 0;
+    let buffer = null;
+    try { buffer = readFileSync(catalogFile); } catch { buffer = null; }
+    if (buffer) {
+      const codesAt = buffer.indexOf(Buffer.from('"codes":'));
+      if (codesAt >= 0) {
+        const braceAt = buffer.indexOf(0x7b, codesAt);
+        if (braceAt >= 0) {
+          const end = objectEnd(buffer, braceAt);
+          if (end > braceAt) { try { codes = JSON.parse(buffer.subarray(braceAt, end).toString('utf8')); } catch { codes = null; } }
+        }
+      }
+      const needle = Buffer.from('"models":[');
+      const startAt = buffer.indexOf(needle);
+      if (startAt >= 0) {
+        const insModel = db.prepare('INSERT OR REPLACE INTO models VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+        const insMt = db.prepare('INSERT INTO mts VALUES (?,?,?,?)');
+        const byMt = new Map(), byMc = new Map(), byName = new Map();
+        const addMap = (map, key, id) => { let set = map.get(key); if (!set) { set = new Set(); map.set(key, set); } set.add(id); };
+        const length = buffer.length;
+        let at = startAt + needle.length;
+        let seq = 0;
+        db.exec('BEGIN');
+        while (at < length) {
+          while (at < length) {
+            const c = buffer[at];
+            if (c === 0x2c || c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09) at += 1; else break;
+          }
+          if (buffer[at] !== 0x7b) break;
+          const begin = at;
+          const end = objectEnd(buffer, begin);
+          if (end <= begin) break;
+          at = end;
+          let record;
+          try { record = JSON.parse(buffer.subarray(begin, end).toString('utf8')); } catch { continue; }
+          if (!record || typeof record.id !== 'string') continue;
+          codeTableProjection(record, codes);
+          const lite = identityRow(record, brands);
+          if (!lite) continue;
+          let hint = null; let hintCount = 0;
+          for (const key of HINT_KEYS) {
+            const value = cleanText(typeof record[key] === 'number' ? String(record[key]) : record[key], 160);
+            if (value) { hint = hint || {}; hint[key] = value; hintCount += 1; }
+          }
+          let extra = null;
+          for (const key of EXTRA_KEYS) {
+            const value = record[key];
+            if (value === undefined || value === null) continue;
+            if (Array.isArray(value) && !value.length) continue;
+            if (!Array.isArray(value) && typeof value === 'object' && !Object.keys(value).length) continue;
+            extra = extra || {}; extra[key] = value;
+          }
+          const isSku = lite.manufacturerSku ? 1 : 0;
+          const productKey = lite.brandId === 'lenovo' && !isSku && hint?.manufacturerProductKey ? hint.manufacturerProductKey.toUpperCase() : null;
+          insModel.run(seq++, lite.id, lite.brandId, lite.displayName, lite.modelCode, lite.year, lite.manufacturerSku, lite.configurationScope, JSON.stringify(lite.machineTypes), isSku, begin, end, null, productKey, hintCount ? JSON.stringify(hint) : null, extra ? JSON.stringify(extra) : null);
+          for (const mt of lite.machineTypes) insMt.run(lite.brandId, mt, lite.id, isSku);
+          const entry = byBrand[lite.brandId] || (byBrand[lite.brandId] = { platform: 0, sku: 0 });
+          if (isSku) { skuCount += 1; entry.sku += 1; }
+          else {
+            platformCount += 1; entry.platform += 1;
+            for (const mt of lite.machineTypes) addMap(byMt, `${lite.brandId}|${mt}`, lite.id);
+            if (lite.modelCode) addMap(byMc, `${lite.brandId}|${lite.modelCode.toUpperCase()}`, lite.id);
+            if (lite.displayName) addMap(byName, `${lite.brandId}|${lite.displayName.trim().toLowerCase()}`, lite.id);
+          }
+        }
+        if (skuCount > 0 && platformCount > 0) {
+          const updParent = db.prepare('UPDATE models SET parent_id = ? WHERE id = ?');
+          const skuIter = db.prepare('SELECT id, brand_id, display_name, model_code, manufacturer_sku, machine_types FROM models WHERE is_sku = 1').iterate();
+          for (const m of skuIter) {
+            const b = m.brand_id;
+            const cands = new Set();
+            let mts = [];
+            try { mts = JSON.parse(m.machine_types); } catch { mts = []; }
+            if (b === 'lenovo' && m.manufacturer_sku && m.manufacturer_sku.length >= 4) mts.push(m.manufacturer_sku.slice(0, 4).toUpperCase());
+            for (const mt of mts) { const s = byMt.get(`${b}|${String(mt).toUpperCase()}`); if (s) for (const id of s) cands.add(id); }
+            let pid = null;
+            if (cands.size === 1) pid = [...cands][0];
+            else if (m.model_code) {
+              const s = byMc.get(`${b}|${m.model_code.toUpperCase()}`);
+              if (s && s.size === 1) pid = [...s][0];
+            }
+            if (!pid) {
+              const dn = (m.display_name || '').split(' / ')[0].trim().toLowerCase();
+              if (dn) {
+                const s = byName.get(`${b}|${dn}`) || (b === 'lenovo' ? byName.get(`${b}|lenovo ${dn}`) : null);
+                if (s && s.size === 1) pid = [...s][0];
+              }
+            }
+            if (pid) updParent.run(pid, m.id);
+          }
+        }
+        db.exec('COMMIT');
+      }
+    }
+    db.exec(`
+      CREATE INDEX idx_models_brand_sku ON models(brand_id, is_sku, seq);
+      CREATE INDEX idx_models_sku ON models(is_sku, seq);
+      CREATE INDEX idx_models_sku_val ON models(brand_id, manufacturer_sku COLLATE NOCASE) WHERE manufacturer_sku IS NOT NULL;
+      CREATE INDEX idx_models_code ON models(brand_id, model_code COLLATE NOCASE, is_sku) WHERE model_code IS NOT NULL;
+      CREATE INDEX idx_models_pk ON models(product_key) WHERE product_key IS NOT NULL;
+      CREATE INDEX idx_mts ON mts(brand_id, mt, is_sku);
+    `);
+    const insMeta = db.prepare('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)');
+    insMeta.run('ver', CATALOG_INDEX_VERSION);
+    insMeta.run('sig', catalogSignature);
+    insMeta.run('codes', JSON.stringify(codes));
+    insMeta.run('stats', JSON.stringify({ platform: platformCount, sku: skuCount, total: platformCount + skuCount, byBrand }));
+  }
+
+  const getMeta = k => { try { const r = db.prepare('SELECT v FROM meta WHERE k = ?').get(k); return r ? JSON.parse(r.v) : null; } catch { return null; } };
+  const codes = getMeta('codes');
+  const stats = getMeta('stats') || { platform: 0, sku: 0, total: 0, byBrand: {} };
+  const stmts = {
+    hasId: db.prepare('SELECT 1 FROM models WHERE id = ?'),
+    getSpan: db.prepare('SELECT byte_start, byte_end FROM models WHERE id = ?'),
+    getHint: db.prepare('SELECT hints_json FROM models WHERE id = ?'),
+    getExtra: db.prepare('SELECT extras_json FROM models WHERE id = ?'),
+    getParent: db.prepare('SELECT parent_id FROM models WHERE id = ?'),
+    bySku: db.prepare('SELECT id, brand_id, display_name, model_code, year, manufacturer_sku, configuration_scope, machine_types FROM models WHERE brand_id = ? AND manufacturer_sku = ? COLLATE NOCASE LIMIT 2'),
+    byCodeAll: db.prepare('SELECT id, brand_id, display_name, model_code, year, manufacturer_sku, configuration_scope, machine_types FROM models WHERE brand_id = ? AND model_code = ? COLLATE NOCASE LIMIT 2'),
+    byCodePlat: db.prepare('SELECT id, brand_id, display_name, model_code, year, manufacturer_sku, configuration_scope, machine_types FROM models WHERE brand_id = ? AND model_code = ? COLLATE NOCASE AND is_sku = 0 LIMIT 2'),
+    byMtAll: db.prepare('SELECT DISTINCT m.id, m.brand_id, m.display_name, m.model_code, m.year, m.manufacturer_sku, m.configuration_scope, m.machine_types FROM mts t JOIN models m ON m.id = t.model_id WHERE t.brand_id = ? AND t.mt = ? LIMIT 2'),
+    byMtPlat: db.prepare('SELECT DISTINCT m.id, m.brand_id, m.display_name, m.model_code, m.year, m.manufacturer_sku, m.configuration_scope, m.machine_types FROM mts t JOIN models m ON m.id = t.model_id WHERE t.brand_id = ? AND t.mt = ? AND t.is_sku = 0 LIMIT 2'),
+    byProductKey: db.prepare('SELECT id, brand_id, display_name, model_code, year, manufacturer_sku, configuration_scope, machine_types FROM models WHERE product_key = ?'),
+    allIds: db.prepare('SELECT id FROM models ORDER BY seq')
+  };
+  const rowToLite = r => r ? {
+    id: r.id, brandId: r.brand_id, displayName: r.display_name, modelCode: r.model_code,
+    year: r.year, manufacturerSku: r.manufacturer_sku, configurationScope: r.configuration_scope,
+    machineTypes: r.machine_types ? JSON.parse(r.machine_types) : []
+  } : null;
+
+  return {
+    db, codes, stats, stmts, rowToLite,
+    hasId: id => typeof id === 'string' && Boolean(stmts.hasId.get(id)),
+    getSpan: id => { if (typeof id !== 'string') return null; const r = stmts.getSpan.get(id); return r ? [r.byte_start, r.byte_end] : null; },
+    getHint: id => { if (typeof id !== 'string') return null; const r = stmts.getHint.get(id); return r?.hints_json ? JSON.parse(r.hints_json) : null; },
+    getExtra: id => { if (typeof id !== 'string') return null; const r = stmts.getExtra.get(id); return r?.extras_json ? JSON.parse(r.extras_json) : null; },
+    getParent: id => typeof id === 'string' ? (stmts.getParent.get(id)?.parent_id || null) : null,
+    close: () => { try { db.close(); } catch { /* 已关闭 */ } }
+  };
+}
+
+function catalogReader(file) {
+  let fd = null;
+  return {
+    read(span) {
+      if (fd === null) fd = openSync(file, 'r');
+      const size = span[1] - span[0];
+      const buffer = Buffer.allocUnsafe(size);
+      let read = 0;
+      while (read < size) {
+        const got = readSync(fd, buffer, read, size - read, span[0] + read);
+        if (!got) break;
+        read += got;
+      }
+      return JSON.parse(buffer.subarray(0, read).toString('utf8'));
+    },
+    close() { if (fd !== null) { try { closeSync(fd); } catch { /* 已关闭 */ } fd = null; } }
+  };
+}
+
+function loadModel(lazy, id) {
+  if (!lazy) return null;
+  const overlay = lazy.overlays.get(id);
+  const span = lazy.idx.getSpan(id);
+  if (!span && !overlay) return null;
+  let record = null;
+  if (span) { try { record = lazy.reader.read(span); } catch { record = null; } }
+  if (record && overlay) record = { ...record, ...overlay, id };
+  if (!record) record = overlay;
+  return publicModel(codeTableProjection(record, lazy.codeTable), lazy.brands);
+}
+
+function mergedCatalogStats(baseStats, extraModels) {
+  if (!extraModels.length) return baseStats;
+  const byBrand = Object.fromEntries(Object.entries(baseStats.byBrand).map(([k, v]) => [k, { ...v }]));
+  let platform = baseStats.platform;
+  let sku = baseStats.sku;
+  for (const model of extraModels) {
+    const entry = byBrand[model.brandId] || (byBrand[model.brandId] = { platform: 0, sku: 0 });
+    if (model.manufacturerSku) { sku += 1; entry.sku += 1; } else { platform += 1; entry.platform += 1; }
+  }
+  return { platform, sku, total: platform + sku, byBrand };
+}
+
 function publicModel(value, brands) {
   if (!value || !modelIdPattern.test(value.id || '') || !brands.some(b => b.id === value.brandId)) return null;
   const slots = v => Number.isInteger(v) && v >= 0 && v <= 16 ? v : null;
@@ -96,6 +381,59 @@ function publicModel(value, brands) {
     sources: links(value.sources), resources: links(value.resources), images,
     verificationStatus: ['verified', 'reference', 'unverified', 'conflict'].includes(value.verificationStatus) ? value.verificationStatus : 'unverified'
   });
+}
+
+function evidenceAttachments(value) {
+  if (!value || typeof value !== 'object') return { boardDocuments: [], biosKeys: null, diagnosticCodes: [], boardNumber: null, boardRevision: null };
+  const compactUrl = safeUrl(value.boardUrl);
+  const boardDocuments = Array.isArray(value.boardDocuments) ? value.boardDocuments.slice(0, 30).flatMap(item => {
+    const url = safeUrl(item?.url);
+    return url ? [{ title: cleanText(item.title, 160) || '官方文档', kind: cleanText(item.kind, 40), scope: cleanText(item.scope, 300), url }] : [];
+  }) : compactUrl ? [{ title: cleanText(value.boardTitle, 160) || '官方文档', kind: 'service_manual', scope: '', url: compactUrl }] : [];
+  const biosKeys = value.biosKeys && typeof value.biosKeys === 'object' ? {
+    setup: cleanText(value.biosKeys.setup, 240), bootMenu: cleanText(value.biosKeys.bootMenu, 240),
+    ...(cleanText(value.biosKeys.recovery, 240) ? { recovery: cleanText(value.biosKeys.recovery, 240) } : {})
+  } : null;
+  const diagnosticCodes = Array.isArray(value.diagnosticCodes) ? value.diagnosticCodes.slice(0, 25).flatMap(item => {
+    const code = cleanText(item?.code, 60);
+    return code ? [{ code, description: cleanText(item.description, 200), sourceUrl: safeUrl(item.sourceUrl) }] : [];
+  }) : [];
+  const boardNumber = cleanText(value.boardNumber, 80);
+  const boardRevision = cleanText(value.boardRevision, 40);
+  return { boardDocuments, biosKeys, diagnosticCodes, boardNumber, boardRevision };
+}
+
+function presentModel(model, index) {
+  const ownExtras = evidenceAttachments(index.config.idx.getExtra(model.id));
+  const parentId = index.config.idx.getParent(model.id) || null;
+  if (!parentId || parentId === model.id) return { ...model, ...ownExtras };
+  const parent = loadModel(index.config.lazy, parentId);
+  const parentExtras = evidenceAttachments(index.config.idx.getExtra(parentId));
+  if (!parent) return { ...model, ...ownExtras };
+  const mergeBy = (a, b, keyFn, cap) => {
+    const seen = new Set();
+    const out = [];
+    for (const item of [...(a || []), ...(b || [])]) {
+      const k = keyFn(item);
+      if (!k || seen.has(k)) continue;
+      seen.add(k); out.push(item);
+      if (out.length >= cap) break;
+    }
+    return out;
+  };
+  return {
+    ...model,
+    invertedMotherboard: model.invertedMotherboard ?? parent.invertedMotherboard,
+    batteryConnector: model.batteryConnector || parent.batteryConnector,
+    images: mergeBy(model.images, parent.images, x => x?.url, 12),
+    resources: mergeBy(model.resources, parent.resources, x => x?.url, 20),
+    boardDocuments: mergeBy(ownExtras.boardDocuments, parentExtras.boardDocuments, x => x?.url, 30),
+    biosKeys: ownExtras.biosKeys || parentExtras.biosKeys,
+    diagnosticCodes: ownExtras.diagnosticCodes.length ? ownExtras.diagnosticCodes : parentExtras.diagnosticCodes,
+    boardNumber: ownExtras.boardNumber || parentExtras.boardNumber,
+    boardRevision: ownExtras.boardRevision || parentExtras.boardRevision,
+    parentPlatform: { id: parent.id, displayName: parent.displayName }
+  };
 }
 
 function providerText(value, serial, maximum = 180) {
@@ -236,19 +574,30 @@ function safeEnrichment(value, serial) {
   return {status,fields,resources,sources:enriched ? sources : []};
 }
 
-function exactCatalogMatch(identity, models) {
-  const brandModels = models.filter(model => model.brandId === identity.brandId);
+function exactCatalogMatch(identity, extraModels, idx) {
+  const b = identity.brandId;
   const sku = identity.manufacturerSku?.toUpperCase();
-  const skuMatches = sku ? brandModels.filter(model => model.manufacturerSku?.toUpperCase() === sku) : [];
-  if (skuMatches.length) return skuMatches.length === 1 ? skuMatches[0] : null;
-  const eligible = brandModels.filter(model => !sku || !model.manufacturerSku);
-  const codes = eligible.filter(model => model.modelCode?.toUpperCase() === identity.modelCode?.toUpperCase());
-  if (codes.length) return codes.length === 1 ? codes[0] : null;
-  const types = identity.machineType ? eligible.filter(model => model.machineTypes.includes(identity.machineType.toUpperCase())) : [];
-  return types.length === 1 ? types[0] : null;
+  if (sku) {
+    const hits = idx.stmts.bySku.all(b, sku).map(idx.rowToLite);
+    for (const m of extraModels) if (m.brandId === b && m.manufacturerSku?.toUpperCase() === sku) hits.push(m);
+    if (hits.length) return hits.length === 1 ? hits[0] : null;
+  }
+  const code = identity.modelCode?.toUpperCase();
+  if (code) {
+    const hits = (sku ? idx.stmts.byCodePlat : idx.stmts.byCodeAll).all(b, code).map(idx.rowToLite);
+    for (const m of extraModels) if (m.brandId === b && (!sku || !m.manufacturerSku) && m.modelCode?.toUpperCase() === code) hits.push(m);
+    if (hits.length) return hits.length === 1 ? hits[0] : null;
+  }
+  const mt = identity.machineType?.toUpperCase();
+  if (mt) {
+    const hits = (sku ? idx.stmts.byMtPlat : idx.stmts.byMtAll).all(b, mt).map(idx.rowToLite);
+    for (const m of extraModels) if (m.brandId === b && (!sku || !m.manufacturerSku) && m.machineTypes.includes(mt)) hits.push(m);
+    return hits.length === 1 ? hits[0] : null;
+  }
+  return null;
 }
 
-function specificationCatalogMatch(identity, models, hints, enrichment) {
+function specificationCatalogMatch(identity, extraModels, idx, enrichment) {
   // The official adapter emits this pair only after the PSREF document's body
   // matches the resolved platform. A support marketing name alone is no bridge.
   if (identity.brandId !== 'lenovo' || identity.manufacturerSku || !enrichment) return null;
@@ -272,9 +621,9 @@ function specificationCatalogMatch(identity, models, hints, enrichment) {
   }
   if (keys.size !== 1) return null;
   const [key] = keys;
-  const matches = models.filter(model => model.brandId === 'lenovo' && !model.manufacturerSku &&
-    hints.get(model.id)?.manufacturerProductKey?.toUpperCase() === key &&
-    (!model.machineTypes.length || identity.machineType && model.machineTypes.includes(identity.machineType.toUpperCase())));
+  const candidates = idx.stmts.byProductKey.all(key).map(idx.rowToLite);
+  for (const m of extraModels) if (m.brandId === 'lenovo' && !m.manufacturerSku && m.manufacturerProductKey?.toUpperCase() === key) candidates.push(m);
+  const matches = candidates.filter(model => !model.machineTypes.length || identity.machineType && model.machineTypes.includes(identity.machineType.toUpperCase()));
   return matches.length === 1 ? matches[0] : null;
 }
 
@@ -512,8 +861,8 @@ export async function createApp(options = {}) {
   const enricher = options.enricher || enrichRepairModel;
   const enrichmentVersion = options.enrichmentVersion || ENRICHMENT_VERSION;
   const enrichmentTimeoutMs = Math.max(1,Math.min(options.enrichmentTimeoutMs ?? 25000,30000));
-  const enrichmentResponseWaitMs = Math.max(0,Math.min(options.enrichmentResponseWaitMs ??
-    (options.enrichmentTimeoutMs === undefined ? 4000 : enrichmentTimeoutMs),enrichmentTimeoutMs));
+  const defaultResponseWaitMs = options.enrichmentTimeoutMs === undefined ? (options.enricher ? 4000 : 0) : enrichmentTimeoutMs;
+  const enrichmentResponseWaitMs = Math.max(0,Math.min(options.enrichmentResponseWaitMs ?? defaultResponseWaitMs,enrichmentTimeoutMs));
   const enrichmentMaxJobs = Math.max(1,Math.min(options.enrichmentMaxJobs ?? 4,16));
   const enrichmentNegativeTTLms = Math.max(1,options.enrichmentNegativeTTLms ?? 24 * 60 * 60 * 1000);
   const enrichmentFailureTTLms = Math.max(1,options.enrichmentFailureTTLms ?? 60 * 1000);
@@ -535,37 +884,48 @@ export async function createApp(options = {}) {
     if (rates.size > 10000) for (const [id, entry] of rates) if (entry.until < now) rates.delete(id);
   }
   async function config() {
-    const signature = (await Promise.all([configPaths.providers, configPaths.catalog].map(async file => {
+    const [provSig, catSig] = await Promise.all([configPaths.providers, configPaths.catalog].map(async file => {
       try { const info = await stat(file); return `${info.mtimeMs}:${info.ctimeMs}:${info.size}`; }
       catch (error) { if (error.code === 'ENOENT') return 'missing'; throw error; }
-    }))).join('|')+'|contributions:'+dataAccess.version();
+    }));
+    const signature = `${provSig}|${catSig}|contributions:${dataAccess.version()}`;
     if (!cachedConfig || signature !== cachedSignature) {
-      const [overrides, catalog] = await Promise.all([jsonFile(configPaths.providers, {}), jsonFile(configPaths.catalog, { models: [] })]);
-      const brands = defaults.map(brand => ({ ...brand, warrantyUrl: safeUrl(overrides.brands?.find(b => b.id === brand.id)?.warrantyUrl) || brand.warrantyUrl }));
-      const rawModels=(Array.isArray(catalog.models)?catalog.models:[]).map(model=>({...model}));
-      const byId=new Map(rawModels.map(model=>[model.id,model]));
-      for(const overlay of dataAccess.models()) {
-        const base=byId.get(overlay.id);
-        if(base) {
-          const identity=Object.fromEntries(['id','brandId','displayName','modelCode','manufacturerSku','machineTypes','year','configurationScope'].filter(k=>base[k]!==undefined).map(k=>[k,base[k]]));
-          Object.assign(base,overlay,identity);
-        } else {rawModels.push(overlay);byId.set(overlay.id,overlay);}
+      const overrides = await jsonFile(configPaths.providers, {});
+      const brands = defaults.map(brand => {
+        const ov = overrides.brands?.find(b => b.id === brand.id);
+        return { ...brand, warrantyUrl: safeUrl(ov?.warrantyUrl) || brand.warrantyUrl, globalWarrantyUrl: safeUrl(ov?.globalWarrantyUrl) || brand.globalWarrantyUrl };
+      });
+      const reuseCatalog = cachedConfig && cachedConfig.catSig === catSig;
+      const idx = reuseCatalog ? cachedConfig.idx : openCatalogIndex(configPaths.catalog, path.join(dataDir, 'catalog-index.sqlite'), catSig, brands);
+      const reader = reuseCatalog ? cachedConfig.lazy.reader : catalogReader(configPaths.catalog);
+      if (!reuseCatalog) {
+        if (cachedConfig?.lazy?.reader) cachedConfig.lazy.reader.close();
+        if (cachedConfig?.idx) cachedConfig.idx.close();
       }
-      const models = rawModels.map(model => publicModel(model, brands)).filter(Boolean);
-      const hints = new Map((Array.isArray(catalog.models) ? catalog.models : []).filter(item => item && typeof item.id === 'string').map(item => [item.id,
-        Object.fromEntries(['manufacturerProductId','manufacturerProductKey','productLine','hpSupportModelId','hpSupportSeriesId']
-          .map(key => [key,cleanText(typeof item[key] === 'number' ? String(item[key]) : item[key],160)]).filter(([,value]) => value))]));
-      cachedConfig = { brands, models, hints, rawById:new Map(rawModels.map(model=>[model.id,model])) }; cachedSignature = signature;
+      const overlays = new Map();
+      const extraModels = [];
+      const extraById = new Map();
+      for (const overlay of dataAccess.models()) {
+        overlays.set(overlay.id, overlay);
+        if (!idx.hasId(overlay.id)) {
+          const lite = identityRow(overlay, brands);
+          if (lite) {
+            if (overlay.manufacturerProductKey) lite.manufacturerProductKey = cleanText(overlay.manufacturerProductKey, 160);
+            extraModels.push(lite);
+            extraById.set(lite.id, lite);
+          }
+        }
+      }
+      cachedConfig = { catSig, brands, idx, extraModels, extraById, lazy: { idx, overlays, codeTable: idx.codes, reader, brands } }; cachedSignature = signature;
     }
     if (!publicIndex || cachedMetadataVersion !== metadataVersion || publicIndex.config !== cachedConfig) {
-      const {brands, models:catalogModels} = cachedConfig;
-      const staticIds = new Set(catalogModels.map(model => model.id));
+      const { brands, idx, extraModels, extraById } = cachedConfig;
       for (const identity of readIdentities.all()) {
         const enrichment = cachedEnrichment(identity);
-        const match = exactCatalogMatch(identity, catalogModels) || specificationCatalogMatch(identity,catalogModels,cachedConfig.hints,enrichment);
+        const match = exactCatalogMatch(identity, extraModels, idx) || specificationCatalogMatch(identity, extraModels, idx, enrichment);
         const target = match?.id || identity.discoveredId;
         if (target !== identity.canonicalId) updateCanonical.run(target, new Date().toISOString(), identity.identityKey);
-        if (enrichment && enrichment.canonicalId !== target) associateEnrichment.run(target,enrichment.cacheKey);
+        if (enrichment && enrichment.canonicalId !== target) associateEnrichment.run(target, enrichment.cacheKey);
       }
       const targets = new Map();
       for (const {aliasId,canonicalId} of readAliasTargets.all()) {
@@ -573,23 +933,28 @@ export async function createApp(options = {}) {
         targets.get(aliasId).add(canonicalId);
       }
       const aliases = new Map([...targets].filter(([,ids]) => ids.size === 1).map(([id,ids]) => [id,[...ids][0]]));
-      const models = [...catalogModels];
+      const discoveredModels = [];
+      const byId = new Map();
       for (const discovered of readDiscovered.all()) {
-        if (staticIds.has(discovered.id) || (aliases.has(discovered.id) && aliases.get(discovered.id) !== discovered.id)) continue;
+        if (idx.hasId(discovered.id) || extraById.has(discovered.id) || (aliases.has(discovered.id) && aliases.get(discovered.id) !== discovered.id)) continue;
         const model = publicModel({id:discovered.id,brandId:discovered.brandId,displayName:discovered.displayName,
           modelCode:discovered.modelCode,manufacturerSku:discovered.manufacturerSku,
           machineTypes:discovered.machineType ? [discovered.machineType] : [],
           configurationScope:'厂商序列号查询返回的型号；维修字段按各自来源与适用范围展示。',
           sources:discovered.productUrl ? [{title:'厂商产品资料',url:discovered.productUrl}] : [],verificationStatus:'reference'},brands);
-        if (model) models.push(model);
+        if (model) { discoveredModels.push(model); byId.set(model.id, model); }
       }
-      publicIndex = {config:cachedConfig,brands,models,catalogModels,aliases,identities:readIdentities.all(),byId:new Map(models.map(model => [model.id,model]))};
+      const allExtra = discoveredModels.length ? extraModels.concat(discoveredModels) : extraModels;
+      publicIndex = { config: cachedConfig, brands, extraModels: allExtra, aliases, identities: readIdentities.all(), byId };
       cachedMetadataVersion = metadataVersion;
     }
     return publicIndex;
   }
   function resolveModel(id, index, includeEnrichment = true) {
-    let model = index.catalogModels.some(model => model.id === id) ? index.byId.get(id) : index.byId.get(index.aliases.get(id) || id);
+    if (typeof id !== 'string' || !id) return null;
+    const known = index.config.lazy && (index.config.idx.hasId(id) || index.config.lazy.overlays.has(id));
+    const key = known ? id : (index.aliases.get(id) || id);
+    let model = loadModel(index.config.lazy, key) || index.byId.get(key) || null;
     if (!model || !includeEnrichment) return model;
     if (!missingRepair(model).length) return withConfigurationSlots(model);
     // Only expose identity-specific cached data in a generic model page when
@@ -601,7 +966,7 @@ export async function createApp(options = {}) {
        model.id === oemModelId(row.brandId,row.manufacturerSku || row.modelCode)));
     if (candidates.length === 1) {
       const candidate = candidates[0];
-      const target = exactCatalogMatch(candidate,index.catalogModels)?.id || oemModelId(candidate.brandId,candidate.manufacturerSku || candidate.modelCode);
+      const target = exactCatalogMatch(candidate, index.config.extraModels, index.config.idx)?.id || oemModelId(candidate.brandId,candidate.manufacturerSku || candidate.modelCode);
       if (target === model.id) {
         try { return withConfigurationSlots(mergeRepairFields(model,JSON.parse(candidate.fieldsJson),JSON.parse(candidate.sourcesJson),JSON.parse(candidate.resourcesJson))); }
         catch { return withConfigurationSlots(model); }
@@ -610,7 +975,7 @@ export async function createApp(options = {}) {
     const platform = rows.flatMap(row => {
       try {
         const entry = {fields:JSON.parse(row.fieldsJson),sources:JSON.parse(row.sourcesJson),resources:JSON.parse(row.resourcesJson)};
-        return specificationCatalogMatch(row,index.catalogModels,index.config.hints,entry)?.id === model.id ? [entry] : [];
+        return specificationCatalogMatch(row, index.config.extraModels, index.config.idx, entry)?.id === model.id ? [entry] : [];
       } catch { return []; }
     });
     if (!platform.length) return withConfigurationSlots(model);
@@ -703,7 +1068,7 @@ export async function createApp(options = {}) {
             Promise.resolve().then(() => enricher({brandId:identity.brandId,device:{modelCode:identity.modelCode,
               displayName:identity.displayName,manufacturerSku:identity.manufacturerSku,machineType:identity.machineType,
               hpSupportModelId:identity.hpSupportModelId,hpSupportSeriesId:identity.hpSupportSeriesId},
-              model:{...merged,...cachedConfig?.hints?.get(model.id)},missing:missingRepair(merged),signal:controller.signal,
+              model:{...merged,...cachedConfig?.idx?.getHint(model.id)},missing:missingRepair(merged),signal:controller.signal,
               onPartial:result => {
                 if (!acceptingPartials) return;
                 partial = result || {};
@@ -720,6 +1085,7 @@ export async function createApp(options = {}) {
       })();
       job.promise.finally(() => { if (enrichmentInflight.get(cacheKey) === job) enrichmentInflight.delete(cacheKey); }).catch(() => {});
     }
+    if (enrichmentResponseWaitMs === 0) return merged;
     let responseTimer;
     try {
       await Promise.race([job.promise,new Promise(resolve => { responseTimer = setTimeout(resolve,enrichmentResponseWaitMs); })]);
@@ -768,15 +1134,17 @@ export async function createApp(options = {}) {
         if (!['GET', 'POST'].includes(req.method)) throw new PublicError(405, '不支持此操作');
         if (req.method === 'POST') sameOrigin(req);
         const index = await config();
-        const { brands, models } = index;
-        if (req.method === 'GET' && pathname === '/api/config') return json(res, 200, { brands, catalogCount: models.length });
+        const { brands } = index;
+        if (req.method === 'GET' && pathname === '/api/config') return json(res, 200, { brands, catalogCount: index.config.idx.stats.total + index.extraModels.length });
         if(req.method==='GET' && pathname==='/api/data/info') return json(res,200,dataAccess.info());
         if(req.method==='GET' && pathname==='/api/data/export') {
           limit(req,'data-export',20);
           const raw=await jsonFile(configPaths.catalog,{models:[]});
           const rawById=new Map((Array.isArray(raw.models)?raw.models:[]).map(m=>[m.id,m]));
           const overlays=new Map(dataAccess.models().map(m=>[m.id,m]));
-          const exported=models.map(m=>researchProjection(resolveModel(m.id,index),{...rawById.get(m.id),...overlays.get(m.id)}));
+          const exported=[];
+          for (const {id} of index.config.idx.stmts.allIds.iterate()) exported.push(researchProjection(resolveModel(id,index),{...rawById.get(id),...overlays.get(id)}));
+          for (const m of index.extraModels) exported.push(researchProjection(resolveModel(m.id,index),{...rawById.get(m.id),...overlays.get(m.id)}));
           const revision=dataHash(JSON.stringify(exported));
           return json(res,200,{format:'corgi-query-database-v1',exportedAt:new Date().toISOString(),revision,
             counts:{models:exported.length,staticCatalog:Array.isArray(raw.models)?raw.models.length:0,contributedRecords:overlays.size},
@@ -797,8 +1165,17 @@ export async function createApp(options = {}) {
           // old value using a stale pre-upload view of contribution state.
           const currentIndex=await config();
           const contributed=new Map(dataAccess.models().map(row=>[row.id,row]));
-          const current=new Map(currentIndex.models.map(m=>[m.id,researchProjection(resolveModel(m.id,currentIndex),{
-            ...currentIndex.config.rawById.get(m.id),...contributed.get(m.id)})]));
+          const rawCatalog=await jsonFile(configPaths.catalog,{models:[]});
+          const rawById=new Map((Array.isArray(rawCatalog.models)?rawCatalog.models:[]).map(row=>[row.id,row]));
+          const current=new Map();
+          const allIds=[];
+          for (const {id} of currentIndex.config.idx.stmts.allIds.iterate()) allIds.push(id);
+          for (const m of currentIndex.extraModels) allIds.push(m.id);
+          for (const id of allIds) {
+            const record={...rawById.get(id),...contributed.get(id)};
+            const projected=publicModel(codeTableProjection(record,rawCatalog.codes),brands);
+            if (projected) current.set(id,researchProjection(projected,record));
+          }
           const result=dataAccess.submit({payload,body,actor,preview,current,brands:new Set(brands.map(b=>b.id))});
           return json(res,200,result);
         }
@@ -831,7 +1208,7 @@ export async function createApp(options = {}) {
             const identity = {brandId,displayName:deviceName,modelCode,manufacturerSku,machineType,
               hpSupportModelId:providerText(device.hpSupportModelId,serialNumber,30),
               hpSupportSeriesId:providerText(device.hpSupportSeriesId,serialNumber,30)};
-            const catalogMatch = exactCatalogMatch(identity,index.catalogModels);
+            const catalogMatch = exactCatalogMatch(identity, index.config.extraModels, index.config.idx);
             const target = rememberIdentity(identity,catalogMatch?.id,providerUrl(device.productUrl,serialNumber));
             model = resolveModel(target,await config());
             if (!resolved.status || ['identified','matched'].includes(resolved.status)) verifiedIdentity = identity;
@@ -846,34 +1223,97 @@ export async function createApp(options = {}) {
             }
             model = graphicsProjection(model,configuration);
           }
-          if (model) return json(res, 200, { status: 'matched', brandId, model,
+          if (model) {
+            const withExtras = presentModel(model, index);
+            return json(res, 200, { status: 'matched', brandId, model: withExtras,
             device: deviceName && modelCode ? { displayName: deviceName, modelCode, machineType, manufacturerSku,
               officialWarranty: publicOfficialWarranty(device.officialWarranty, serialNumber, brandId, manufacturerSku),
               configuration: publicConfiguration(device.configuration, serialNumber) } : null,
             warranty, matchMethod: 'manufacturer',...(verifiedIdentity ? {enrichment:enrichmentState(verifiedIdentity)} : {}) });
+          }
           if (match) {
             model = resolveModel(match.modelId,index);
             if (model?.brandId !== match.brandId) model = null;
-            if (model) return json(res, 200, { status: 'matched', brandId: model.brandId, model, warranty, matchMethod: 'registered' });
+            if (model) return json(res, 200, { status: 'matched', brandId: model.brandId, model: presentModel(model, index), warranty, matchMethod: 'registered' });
           }
           const {status,message} = lookupFailure(brandId,resolved);
-          return json(res, 200, { status, brandId, brandCandidates, warrantyUrl: brands.find(item => item.id === brandId)?.warrantyUrl, message });
+          const brandInfo = brands.find(item => item.id === brandId);
+          return json(res, 200, { status, brandId, brandCandidates, warrantyUrl: brandInfo?.warrantyUrl, globalWarrantyUrl: brandInfo?.globalWarrantyUrl || null, message });
         }
         if (req.method === 'GET' && pathname === '/api/models') {
           const brandId = url.searchParams.get('brandId');
           const search = (url.searchParams.get('q') || '').slice(0, 100).toLowerCase();
-          const matches = models.flatMap(model => {
-            if (brandId && model.brandId !== brandId) return [];
-            const matchedIdentity = search ? index.identities.find(identity => identity.canonicalId === model.id &&
-              [identity.displayName,identity.modelCode,identity.manufacturerSku,identity.machineType]
-                .some(value => String(value || '').toLowerCase().includes(search))) : null;
-            if (!matchedIdentity && ![model.displayName,model.modelCode,model.manufacturerSku,model.configurationScope]
-              .some(value => String(value || '').toLowerCase().includes(search))) return [];
-            const {id,brandId:b,displayName,modelCode,year,configurationScope} = model;
-            return [{id,brandId:b,displayName,modelCode,year,configurationScope,
-              ...(matchedIdentity ? {matchedIdentity:{displayName:matchedIdentity.displayName,modelCode:matchedIdentity.modelCode}} : {})}];
-          });
-          return json(res, 200, { models: matches });
+          // 目录里同时有平台级记录（无 manufacturerSku）与 SKU 级配置（有 manufacturerSku），
+          // 用 level=platform|sku|all 让调用方按层级取，默认 all 保持兼容。
+          const levelParam = (url.searchParams.get('level') || 'all').toLowerCase();
+          const level = ['platform','sku','all'].includes(levelParam) ? levelParam : 'all';
+          const wantStats = url.searchParams.get('stats') === '1';
+          // 目录已到十万级，列表接口必须分页：默认 50 条、上限 200 条，offset 由前端翻页。
+          const limitParam = Number.parseInt(url.searchParams.get('limit') || '', 10);
+          const offsetParam = Number.parseInt(url.searchParams.get('offset') || '', 10);
+          const pageLimit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(limitParam, 200) : 50;
+          const pageOffset = Number.isFinite(offsetParam) && offsetParam > 0 ? offsetParam : 0;
+          const pageEnd = pageOffset + pageLimit;
+          const identityMatches = new Map();
+          if (search) {
+            for (const identity of index.identities) {
+              if (!identityMatches.has(identity.canonicalId) && [identity.displayName, identity.modelCode, identity.manufacturerSku, identity.machineType]
+                .some(value => String(value || '').toLowerCase().includes(search))) {
+                identityMatches.set(identity.canonicalId, { displayName: identity.displayName, modelCode: identity.modelCode });
+              }
+            }
+          }
+          const where = [];
+          const params = [];
+          if (brandId) { where.push('brand_id = ?'); params.push(brandId); }
+          if (level === 'platform') where.push('is_sku = 0');
+          else if (level === 'sku') where.push('is_sku = 1');
+          if (search) {
+            const textCond = "(INSTR(LOWER(display_name), ?) > 0 OR INSTR(LOWER(COALESCE(model_code, '')), ?) > 0 OR INSTR(LOWER(COALESCE(manufacturer_sku, '')), ?) > 0 OR INSTR(LOWER(COALESCE(configuration_scope, '')), ?) > 0)";
+            const ids = [...identityMatches.keys()];
+            if (ids.length) {
+              where.push(`(${textCond} OR id IN (${ids.map(() => '?').join(',')}))`);
+              params.push(search, search, search, search, ...ids);
+            } else {
+              where.push(textCond);
+              params.push(search, search, search, search);
+            }
+          }
+          const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+          const idxDb = index.config.idx.db;
+          const dbTotal = idxDb.prepare(`SELECT COUNT(*) AS c FROM models ${whereSql}`).get(...params).c;
+          const rows = [];
+          if (pageOffset < dbTotal) {
+            const dbRows = idxDb.prepare(`SELECT id, brand_id, display_name, model_code, year, configuration_scope, manufacturer_sku FROM models ${whereSql} ORDER BY seq LIMIT ? OFFSET ?`).all(...params, pageLimit, pageOffset);
+            for (const r of dbRows) {
+              const matchedIdentity = identityMatches.get(r.id) || null;
+              rows.push({ id: r.id, brandId: r.brand_id, displayName: r.display_name, modelCode: r.model_code, year: r.year, configurationScope: r.configuration_scope,
+                recordType: r.manufacturer_sku ? 'sku' : 'platform',
+                ...(r.manufacturer_sku ? { manufacturerSku: r.manufacturer_sku } : {}),
+                ...(matchedIdentity ? { matchedIdentity } : {}) });
+            }
+          }
+          let extraTotal = 0;
+          for (const model of index.extraModels) {
+            if (brandId && model.brandId !== brandId) continue;
+            if (level === 'platform' && model.manufacturerSku) continue;
+            if (level === 'sku' && !model.manufacturerSku) continue;
+            const matchedIdentity = identityMatches.get(model.id) || null;
+            if (search && !matchedIdentity && ![model.displayName, model.modelCode, model.manufacturerSku, model.configurationScope]
+              .some(value => String(value || '').toLowerCase().includes(search))) continue;
+            const pos = dbTotal + extraTotal;
+            extraTotal += 1;
+            if (pos < pageOffset || rows.length >= pageLimit) continue;
+            const { id, brandId: b, displayName, modelCode, year, configurationScope, manufacturerSku } = model;
+            rows.push({ id, brandId: b, displayName, modelCode, year, configurationScope,
+              recordType: manufacturerSku ? 'sku' : 'platform',
+              ...(manufacturerSku ? { manufacturerSku } : {}),
+              ...(matchedIdentity ? { matchedIdentity } : {}) });
+          }
+          const total = dbTotal + extraTotal;
+          const payload = { models: rows, total, offset: pageOffset, limit: pageLimit, hasMore: pageEnd < total, level };
+          if (wantStats) payload.stats = mergedCatalogStats(index.config.idx.stats, index.extraModels);
+          return json(res, 200, payload);
         }
         const pollRoute = pathname.match(/^\/api\/models\/([a-zA-Z0-9_-]+)\/enrichment$/);
         if (pollRoute) {
@@ -892,7 +1332,7 @@ export async function createApp(options = {}) {
           // Polling reads only sanitized public progress for the original public
           // identity. It never repeats an OEM serial lookup or starts a job.
           const updated = cached ? mergeRepairFields(model,cached.fields,cached.sources,cached.resources) : model;
-          return json(res,200,{model:updated,enrichment:enrichmentState(identity)});
+          return json(res,200,{model:presentModel(updated, index),enrichment:enrichmentState(identity)});
         }
         const route = pathname.match(/^\/api\/models\/([a-zA-Z0-9_-]+)(?:\/(comments)(?:\/([a-zA-Z0-9_-]{1,120})\/(edit|delete|restore))?)?$/);
         if (route) {
@@ -908,7 +1348,7 @@ export async function createApp(options = {}) {
             const identity = {brandId:model.brandId,displayName:model.displayName,modelCode:model.modelCode || model.id,
               manufacturerSku:model.manufacturerSku || null,machineType:model.machineTypes.length === 1 ? model.machineTypes[0] : null};
             model = await enrichModel(model,identity,null);
-            return json(res, 200, { model,enrichment:enrichmentState(identity) });
+            return json(res, 200, { model:presentModel(model, index),enrichment:enrichmentState(identity) });
           }
           if (route[2] && req.method === 'GET') return json(res, 200, { comments: queryComments.all(model.id,model.id) });
           if (route[2] && req.method === 'POST') {
@@ -952,7 +1392,7 @@ export async function createApp(options = {}) {
     const jobs = [...enrichmentInflight.values()];
     for (const job of jobs) job.cancel?.();
     await Promise.allSettled(jobs.map(job => job.promise));
-    dataAccess.close();db.close();
+    cachedConfig?.lazy?.reader?.close();cachedConfig?.idx?.close();dataAccess.close();db.close();
   } };
 }
 

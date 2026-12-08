@@ -2,7 +2,9 @@
 // an externally versioned API; preserve the official-page fallback on failures.
 // No serials, response bodies, cookies, credentials, or request URLs are logged.
 const ORIGIN = 'https://newsupport.lenovo.com.cn';
+const GLOBAL_ORIGIN = 'https://pcsupport.lenovo.com';
 const WARRANTY_PAGE = `${ORIGIN}/guardeploySearch.html`;
+const GLOBAL_WARRANTY_PAGE = `${GLOBAL_ORIGIN}/us/en/warranty-lookup`;
 const CONFIGURATION_PAGE = `${ORIGIN}/deviceDeploy.html`;
 const MAIN_SERVICE_CLASSES = new Set(['基础服务', 'EB延保类', 'EB上门类', '延保类', '延保类服务',
   '上门类', '延保及上门类服务', '部件延保及上门类服务', 'SB延保类']);
@@ -125,13 +127,74 @@ function normalizeWarranty(data, checkedAt) {
   };
 }
 
+function normalizeGlobalWarranty(data, serial, checkedAt) {
+  const unknown = { status: 'unknown', startDate: null, endDate: null, coverages: [], reasonCode: 'verification_required', checkedAt, sourceUrl: GLOBAL_WARRANTY_PAGE };
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return unknown;
+  const machineInfo = data.machineInfo && typeof data.machineInfo === 'object' ? data.machineInfo : null;
+  const returnedSerial = text(machineInfo?.serial, 64);
+  if (returnedSerial && !returnedSerial.includes('*') && returnedSerial.toUpperCase() !== serial) return unknown;
+  const systemToday = isoDate(data.systemTime) || checkedAt.slice(0, 10);
+  const groups = [
+    ['base', Array.isArray(data.baseWarranties) ? data.baseWarranties : []],
+    ['extension', Array.isArray(data.upgradeWarranties) ? data.upgradeWarranties : []],
+    ['extension', Array.isArray(data.contractWarranties) ? data.contractWarranties : []],
+  ];
+  const coverages = [];
+  const mainDates = [];
+  for (const [groupType, list] of groups) {
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const name = text(item.name, 120);
+      if (!name) continue;
+      const startDate = isoDate(item.startDate);
+      const endDate = isoDate(item.endDate);
+      const category = String(item.category || '').toUpperCase();
+      const wType = category === 'COMPONENT' ? 'service' : groupType;
+      const status = endDate ? (endDate >= systemToday ? 'active' : 'expired') : 'unknown';
+      coverages.push({
+        name,
+        type: wType,
+        startDate,
+        endDate,
+        status,
+        description: text(item.description, 2500),
+        parts: { startDate: null, endDate: null },
+        labor: { startDate: null, endDate: null },
+        onsite: { startDate: null, endDate: null },
+      });
+      if (category !== 'COMPONENT' && startDate && endDate && startDate <= endDate) {
+        mainDates.push({ startDate, endDate, status });
+      }
+    }
+  }
+  if (!mainDates.length && data.currentWarranty && typeof data.currentWarranty === 'object') {
+    const startDate = isoDate(data.currentWarranty.startDate);
+    const endDate = isoDate(data.currentWarranty.endDate);
+    if (startDate && endDate && startDate <= endDate) {
+      mainDates.push({ startDate, endDate, status: endDate >= systemToday ? 'active' : 'expired' });
+    }
+  }
+  if (!mainDates.length) return { ...unknown, coverages };
+  const startDate = mainDates.map(item => item.startDate).sort()[0];
+  const endDate = mainDates.map(item => item.endDate).sort().at(-1);
+  const status = typeof data.oow === 'boolean' ? (data.oow ? 'expired' : 'active') : (endDate >= systemToday ? 'active' : 'expired');
+  return {
+    status,
+    startDate,
+    endDate,
+    coverages,
+    checkedAt,
+    sourceUrl: GLOBAL_WARRANTY_PAGE,
+  };
+}
+
 function failureCode(response) {
   if (response.status === 401 || response.status === 403) return 'oem_access_required';
   if (response.status === 429) return 'oem_rate_limited';
   return 'oem_http_error';
 }
 
-export function createLenovoResolver({fetchImpl = globalThis.fetch, timeoutMs = 10000} = {}) {
+export function createLenovoResolver({fetchImpl = globalThis.fetch, timeoutMs = 10000, enableGlobalFallback = fetchImpl === globalThis.fetch} = {}) {
   return async function identify({serialNumber, brandId, signal} = {}) {
     if (brandId && brandId !== 'lenovo') return {status:'not_configured', reasonCode:'provider_brand_mismatch'};
     const serial = typeof serialNumber === 'string' ? serialNumber.trim().toUpperCase() : '';
@@ -139,12 +202,14 @@ export function createLenovoResolver({fetchImpl = globalThis.fetch, timeoutMs = 
     if (signal?.aborted) return {status:'unavailable', reasonCode:'lookup_aborted'};
     const deadline = AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, 11000)));
     const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    async function request(pathname, query = null) {
+    async function request(pathname, query = null, capMs = null) {
+      const callDeadline = capMs && capMs < timeoutMs ? AbortSignal.timeout(capMs) : null;
+      const callSignal = callDeadline ? AbortSignal.any([requestSignal, callDeadline]) : requestSignal;
       try {
         const url = new URL(pathname, ORIGIN);
         if (query) for (const [key,value] of Object.entries(query)) url.searchParams.set(key, value);
         const response = await fetchImpl(url, {
-          signal:requestSignal, redirect:'error', headers:{Accept:'application/json'},
+          signal:callSignal, redirect:'error', headers:{Accept:'application/json'},
         });
         if (!response.ok) return {error:failureCode(response)};
         if (!/application\/json/i.test(response.headers.get('content-type') || '')) return {error:'oem_response_invalid'};
@@ -152,19 +217,89 @@ export function createLenovoResolver({fetchImpl = globalThis.fetch, timeoutMs = 
         if (!payload || payload.statusCode !== 200) return {error:'oem_not_found'};
         return {data:payload.data};
       } catch {
-        return {error:signal?.aborted ? 'lookup_aborted' : deadline.aborted ? 'oem_timeout' : 'oem_unavailable'};
+        return {error:signal?.aborted ? 'lookup_aborted' : (deadline.aborted || callDeadline?.aborted) ? 'oem_timeout' : 'oem_unavailable'};
       }
     }
-    const [machineResult,warrantyResult,configurationResult] = await Promise.all([
-      request('/api/machine/getmachineinfo', {sn:serial}),
-      request(`/api/drive/${encodeURIComponent(serial)}/drivewarrantyinfo`),
-      request('/api/SupportMachine/ConfigListInfo', {sn:serial}),
-    ]);
+    async function fetchGlobalWarranty(mt, checkedAt) {
+      if (!enableGlobalFallback) return null;
+      try {
+        const ibaseUrl = new URL('/us/en/api/v4/upsell/redport/getIbaseInfo', GLOBAL_ORIGIN);
+        const ibaseResp = await fetchImpl(ibaseUrl, {
+          method: 'POST',
+          signal: requestSignal,
+          redirect: 'error',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' },
+          body: JSON.stringify({ serialNumber: serial, ...(mt ? { machineType: mt } : {}), country: 'us', language: 'en' }),
+        });
+        if (!ibaseResp.ok || !/application\/json/i.test(ibaseResp.headers.get('content-type') || '')) return null;
+        const ibasePayload = await ibaseResp.json();
+        if (ibasePayload?.code !== 0 || !ibasePayload.data || typeof ibasePayload.data !== 'object') return null;
+        return { warranty: normalizeGlobalWarranty(ibasePayload.data, serial, checkedAt), machineInfo: ibasePayload.data.machineInfo || null };
+      } catch { return null; }
+    }
+    async function requestGlobal() {
+      if (!enableGlobalFallback) return null;
+      try {
+        const globalUrl = new URL('/us/en/api/v4/mse/getproducts', GLOBAL_ORIGIN);
+        globalUrl.searchParams.set('productId', serial);
+        const gResp = await fetchImpl(globalUrl, { signal: requestSignal, redirect: 'error', headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
+        if (!gResp.ok || !/application\/json/i.test(gResp.headers.get('content-type') || '')) return null;
+        const list = await gResp.json();
+        const item = Array.isArray(list) ? list[0] : null;
+        const gName = text(item?.Name, 180);
+        const gId = text(item?.Id, 200);
+        if (!gName || gName.toUpperCase().includes(serial)) return null;
+        const mtmMatch = /(?:^|[^A-Z0-9])([A-Z0-9]{10})(?:$|[^A-Z0-9])/i.exec(gId || '') || /Type\s+([A-Z0-9]{4})/i.exec(gName);
+        const gMtm = mtmMatch?.at(1)?.toUpperCase() || null;
+        const gMt = gMtm && gMtm.length >= 4 ? gMtm.slice(0, 4) : null;
+        const checkedAt = new Date().toISOString();
+        let warranty = { status: 'unknown', startDate: null, endDate: null, coverages: [], reasonCode: 'verification_required', checkedAt, sourceUrl: GLOBAL_WARRANTY_PAGE };
+        let finalName = gName;
+        let finalMtm = gMtm;
+        let finalMt = gMt;
+        const globalW = await fetchGlobalWarranty(gMt, checkedAt);
+        if (globalW) {
+          warranty = globalW.warranty;
+          const mi = globalW.machineInfo;
+          const prod = text(mi?.product, 40)?.toUpperCase();
+          const pType = text(mi?.type, 10)?.toUpperCase();
+          const pName = text(mi?.productName, 180);
+          if (prod && !prod.includes(serial)) finalMtm = prod;
+          if (pType && /^[A-Z0-9]{4}$/.test(pType)) finalMt = pType;
+          if (pName && !pName.toUpperCase().includes(serial)) finalName = pName;
+        }
+        return {
+          device: {
+            displayName: finalName,
+            modelCode: finalMtm || finalName,
+            machineType: finalMt,
+            productId: gId && !gId.toUpperCase().includes(serial) ? gId : null,
+            lookupKeys: [...new Set([finalMtm, finalMt].filter(Boolean))],
+            configuration: { cpu: null, gpu: null, gpuType: null, memory: null, storage: null, memorySlotsTotal: null, sourceUrl: GLOBAL_WARRANTY_PAGE, checkedAt },
+            productUrl: GLOBAL_WARRANTY_PAGE,
+          },
+          warranty,
+        };
+      } catch { return null; }
+    }
+    const machinePromise = request('/api/machine/getmachineinfo', {sn:serial});
+    const warrantyPromise = request(`/api/drive/${encodeURIComponent(serial)}/drivewarrantyinfo`, null, 5500);
+    const configurationPromise = request('/api/SupportMachine/ConfigListInfo', {sn:serial}, 5500);
+    const globalPromise = requestGlobal();
+    warrantyPromise.catch(() => {});
+    configurationPromise.catch(() => {});
+    globalPromise.catch(() => {});
+    const machineResult = await machinePromise;
     if (signal?.aborted) return {status:'unavailable', reasonCode:'lookup_aborted'};
-    if (machineResult.error) return {
-      status:machineResult.error === 'oem_not_found' ? 'not_found' : 'unavailable',
-      reasonCode:machineResult.error,
-    };
+    if (machineResult.error) {
+      const globalResult = await globalPromise;
+      if (globalResult && ['oem_not_found','oem_timeout','oem_unavailable'].includes(machineResult.error)) return globalResult;
+      return {
+        status:machineResult.error === 'oem_not_found' ? 'not_found' : 'unavailable',
+        reasonCode:machineResult.error,
+      };
+    }
+    const [warrantyResult, configurationResult] = await Promise.all([warrantyPromise, configurationPromise]);
     const machine = machineResult.data;
     if (!machine || typeof machine !== 'object' || Array.isArray(machine)) return {status:'not_found', reasonCode:'oem_not_found'};
     const returnedSerial = text(machine.MachineNo) || text(machine.SN);
@@ -175,8 +310,14 @@ export function createLenovoResolver({fetchImpl = globalThis.fetch, timeoutMs = 
     // Lenovo defines the first four characters of an MTM as its machine type.
     const machineType = mtm && /^(?:[A-Z0-9]{4}|[A-Z0-9]{7,12})$/i.test(mtm) ? mtm.slice(0,4).toUpperCase() : null;
     const checkedAt = new Date().toISOString();
-    const warranty = normalizeWarranty(warrantyResult.data, checkedAt);
+    let warranty = normalizeWarranty(warrantyResult.data, checkedAt);
     if (warrantyResult.error) warranty.reasonCode = warrantyResult.error;
+    if (warranty.status === 'unknown' && !warranty.endDate && enableGlobalFallback) {
+      const globalW = await fetchGlobalWarranty(machineType, checkedAt);
+      if (globalW && (globalW.warranty.status !== 'unknown' || globalW.warranty.coverages.length)) {
+        warranty = globalW.warranty;
+      }
+    }
     const configuration = normalizeConfiguration(configurationResult.data, mtm, serial, checkedAt);
     if (configurationResult.error) configuration.reasonCode = configurationResult.error;
     return {

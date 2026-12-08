@@ -82,3 +82,19 @@ test('serial accidentally echoed in display fields is never returned', async () 
   assert.equal(result.reasonCode, 'oem_identity_invalid');
   assert.ok(!JSON.stringify(result).includes(serialNumber));
 });
+test('overseas HP serial falls back from cn-zh 204 to us-en when enabled', async () => {
+  const calls = [];
+  const resolver = createHpResolver({
+    enableGlobalFallback: true,
+    fetchImpl: async url => {
+      const href = String(url);
+      calls.push(href);
+      if (href.includes('/cn-zh')) return response({ code: 200, data: { verifyResponse: { code: 204 } } });
+      return response(body());
+    }
+  });
+  const result = await resolver({ serialNumber });
+  assert.equal(calls.length, 2);
+  assert.ok(calls.at(1).includes('/us-en'));
+  assert.equal(result.device.manufacturerSku, 'AB123CD');
+});

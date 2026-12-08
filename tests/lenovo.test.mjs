@@ -338,3 +338,69 @@ test('Lenovo unknown device and non-JSON verification response fail without inve
   const verify = createLenovoResolver({fetchImpl:async()=>new Response('<h1>Verification required</h1>',{headers:{'Content-Type':'text/html'}})});
   assert.deepEqual(await verify({serialNumber:syntheticSerial}),{status:'unavailable',reasonCode:'oem_response_invalid'});
 });
+
+test('Lenovo overseas serial falls back to global pcsupport API and resolves global warranty when enabled', async ()=>{
+  const resolver = createLenovoResolver({
+    enableGlobalFallback: true,
+    fetchImpl: async url => {
+      const href = String(url);
+      if (href.startsWith('https://newsupport.lenovo.com.cn/')) return new Response(JSON.stringify({statusCode:500,data:null}),{headers:{'Content-Type':'application/json'}});
+      if (href.startsWith('https://pcsupport.lenovo.com/us/en/api/v4/mse/getproducts')) {
+        return new Response(JSON.stringify([{Name:'ThinkPad X1 Carbon Gen 11 (Type 21HM)',Id:'LAPTOPS-AND-NETBOOKS/THINKPAD-X-SERIES-LAPTOPS/THINKPAD-X1-CARBON-11TH-GEN-TYPE-21HM-21HN/21HM002GUS'}]),{headers:{'Content-Type':'application/json'}});
+      }
+      if (href.startsWith('https://pcsupport.lenovo.com/us/en/api/v4/upsell/redport/getIbaseInfo')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            oow: false,
+            systemTime: '2025-06-01T00:00:00Z',
+            machineInfo: { product: '21HM002GUS', type: '21HM', productName: 'ThinkPad X1 Carbon Gen 11 (Type 21HM)', serial: syntheticSerial },
+            baseWarranties: [{ name: '3Y Depot Warranty', startDate: '2024-01-10', endDate: '2027-01-09', category: 'MACHINE', description: 'Depot service' }],
+            upgradeWarranties: [],
+          }
+        }), {headers:{'Content-Type':'application/json'}});
+      }
+      throw new Error('Unexpected URL: ' + href);
+    }
+  });
+  const result = await resolver({serialNumber:syntheticSerial});
+  assert.equal(result.device.displayName, 'ThinkPad X1 Carbon Gen 11 (Type 21HM)');
+  assert.equal(result.device.modelCode, '21HM002GUS');
+  assert.equal(result.device.machineType, '21HM');
+  assert.equal(result.warranty.status, 'active');
+  assert.equal(result.warranty.startDate, '2024-01-10');
+  assert.equal(result.warranty.endDate, '2027-01-09');
+  assert.equal(result.warranty.coverages.length, 1);
+  assert.equal(result.warranty.sourceUrl, 'https://pcsupport.lenovo.com/us/en/warranty-lookup');
+});
+
+test('Lenovo CN identity hit falls back to global getIbaseInfo when CN warranty is missing', async ()=>{
+  const resolver = createLenovoResolver({
+    enableGlobalFallback: true,
+    fetchImpl: async url => {
+      const href = String(url);
+      if (href.includes('/api/machine/getmachineinfo')) return new Response(JSON.stringify({statusCode:200,data:syntheticMachine}),{headers:{'Content-Type':'application/json'}});
+      if (href.includes('/drivewarrantyinfo')) return new Response(JSON.stringify({statusCode:500,data:null}),{headers:{'Content-Type':'application/json'}});
+      if (href.includes('/ConfigListInfo')) return new Response(JSON.stringify({statusCode:500,data:null}),{headers:{'Content-Type':'application/json'}});
+      if (href.includes('/api/v4/mse/getproducts')) return new Response(JSON.stringify([]),{headers:{'Content-Type':'application/json'}});
+      if (href.includes('/api/v4/upsell/redport/getIbaseInfo')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            oow: true,
+            systemTime: '2026-01-01T00:00:00Z',
+            machineInfo: { product: '82ZZ000AAA', type: '82ZZ', serial: syntheticSerial },
+            baseWarranties: [{ name: '2Y Depot Warranty', startDate: '2020-01-01', endDate: '2021-12-31', category: 'MACHINE' }],
+          }
+        }), {headers:{'Content-Type':'application/json'}});
+      }
+      throw new Error('Unexpected URL: ' + href);
+    }
+  });
+  const result = await resolver({serialNumber:syntheticSerial});
+  assert.equal(result.device.modelCode, '82ZZ000AAA');
+  assert.equal(result.warranty.status, 'expired');
+  assert.equal(result.warranty.startDate, '2020-01-01');
+  assert.equal(result.warranty.endDate, '2021-12-31');
+  assert.equal(result.warranty.sourceUrl, 'https://pcsupport.lenovo.com/us/en/warranty-lookup');
+});

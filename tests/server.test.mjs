@@ -241,6 +241,37 @@ test('unknown material, layout, connector and slot values stay null while a conf
   assert.equal(gamma.ssdSlotsTotal, null);
 });
 
+test('catalog code tables expand memory and storage strings while official documents, BIOS keys and diagnostic codes stay bound to their own model', async t => {
+  const coded = {
+    codes: { memoryType: ['DDR4-3200 SO-DIMM（双条支持双通道）'], ssdType: ['M.2 2280 PCIe NVMe'] },
+    models: [{
+      id: modelC, brandId: 'lenovo', displayName: 'Fixture coded platform', modelCode: 'FGC-004', year: 2023,
+      mtCode: 0, ssdCode: 0, verificationStatus: 'reference',
+      boardDocuments: [{ title: 'Fixture service manual', kind: 'service_manual', url: 'https://docs.example/fixture.pdf' }],
+      biosKeys: { setup: 'F2', bootMenu: 'F12' },
+      diagnosticCodes: [{ code: 'amber 1, white 1', description: 'TPM detection failure', sourceUrl: 'https://docs.example/diag' }]
+    }]
+  };
+  const f = await fixture(t, { beforeStart: async ({ catalogPath }) => writeFile(catalogPath, JSON.stringify(coded)) });
+  const detail = (await f.get(`/api/models/${modelC}`)).body.model;
+  assert.equal(detail.memoryType, coded.codes.memoryType[0], 'A code table value projects exactly as the stored string');
+  assert.equal(detail.ssdType, coded.codes.ssdType[0]);
+  assert.deepEqual(detail.boardDocuments.map(row => row.url), ['https://docs.example/fixture.pdf']);
+  assert.equal(detail.boardDocuments[0].title, 'Fixture service manual');
+  assert.deepEqual(detail.biosKeys, { setup: 'F2', bootMenu: 'F12' });
+  assert.equal(detail.diagnosticCodes[0].code, 'amber 1, white 1');
+  assert.equal(detail.diagnosticCodes[0].sourceUrl, 'https://docs.example/diag');
+  const listed = (await f.get('/api/models?q=FGC-004')).body.models[0];
+  assert.equal(listed.memoryType, undefined, 'List rows stay slim and never carry spec text');
+  const compact = await fixture(t, { beforeStart: async ({ catalogPath }) => writeFile(catalogPath, JSON.stringify({ models: [{
+    id: modelC, brandId: 'lenovo', displayName: 'Fixture compact document platform', modelCode: 'FGC-005',
+    boardUrl: 'https://docs.example/compact.pdf', boardTitle: 'Fixture compact manual', verificationStatus: 'reference'
+  }] })) });
+  const compactDetail = (await compact.get(`/api/models/${modelC}`)).body.model;
+  assert.deepEqual(compactDetail.boardDocuments.map(row => row.url), ['https://docs.example/compact.pdf'], 'A stored document URL projects as its own document row');
+  assert.equal(compactDetail.boardDocuments[0].title, 'Fixture compact manual');
+});
+
 test('text comments are immediately visible only on their associated model', async t => {
   const f = await fixture(t);
   const commentRoute = `/api/models/${modelA}/comments`;
@@ -642,17 +673,54 @@ test('unrecognized warranty reason codes are dropped without disclosing provider
   assertNoSerial(response.body);
 });
 
-test('model lists return every matching item beyond 75 and still filter by brand and query', async t=>{
+test('model lists page explicitly with totals and still filter by brand and query', async t=>{
   const f = await fixture(t);
   const lenovo = Array.from({length:80},(_,number)=>({id:`fixture-many-${number}`,brandId:'lenovo',
     displayName:`Fixture ${number < 75 ? 'matching' : 'other'} notebook ${number}`,modelCode:`CODE-${String(number).padStart(3,'0')}`}));
   const hp = Array.from({length:5},(_,number)=>({id:`fixture-hp-many-${number}`,brandId:'hp',displayName:`Fixture matching HP ${number}`,modelCode:`HP-${number}`}));
   await f.setModels([...lenovo,...hp]);
-  assert.equal((await f.get('/api/models')).body.models.length,85);
-  assert.equal((await f.get('/api/models?brandId=lenovo')).body.models.length,80);
-  assert.equal((await f.get('/api/models?brandId=lenovo&q=matching')).body.models.length,75);
+  const first = (await f.get('/api/models')).body;
+  assert.equal(first.models.length,50);
+  assert.equal(first.total,85);
+  assert.equal(first.offset,0);
+  assert.equal(first.limit,50);
+  assert.equal(first.hasMore,true);
+  const rest = (await f.get('/api/models?offset=50')).body;
+  assert.equal(rest.offset,50);
+  assert.equal(rest.hasMore,false);
+  assert.equal(rest.models.length,35);
+  assert.equal(new Set([...first.models,...rest.models].map(model=>model.id)).size,85);
+  assert.equal((await f.get('/api/models?limit=200')).body.models.length,85);
+  assert.equal((await f.get('/api/models?brandId=lenovo&limit=200')).body.models.length,80);
+  assert.equal((await f.get('/api/models?brandId=lenovo&q=matching&limit=200')).body.models.length,75);
   assert.deepEqual((await f.get('/api/models?brandId=lenovo&q=CODE-074')).body.models.map(model=>model.id),['fixture-many-74']);
   assert.deepEqual((await f.get('/api/models?brandId=hp&q=CODE-074')).body.models,[]);
+});
+
+test('model list separates platform models from SKU configurations', async t=>{
+  const f = await fixture(t);
+  await f.setModels([
+    {id:'fixture-platform-one',brandId:'lenovo',displayName:'Fixture platform notebook',modelCode:'TP-1'},
+    {id:'fixture-sku-one',brandId:'lenovo',displayName:'Fixture platform notebook',modelCode:'TP-1',manufacturerSku:'20UD001'},
+    {id:'fixture-sku-two',brandId:'hp',displayName:'Fixture HP config',modelCode:'HP-9',manufacturerSku:'9VH68EA'},
+  ]);
+  const all = (await f.get('/api/models?limit=200')).body;
+  assert.equal(all.total,3);
+  assert.equal(all.level,'all');
+  assert.deepEqual(all.models.map(model=>model.recordType).sort(),['platform','sku','sku']);
+  const platform = (await f.get('/api/models?level=platform&limit=200')).body;
+  assert.equal(platform.total,1);
+  assert.deepEqual(platform.models.map(model=>model.id),['fixture-platform-one']);
+  const sku = (await f.get('/api/models?level=sku&limit=200')).body;
+  assert.equal(sku.total,2);
+  assert.deepEqual(sku.models.map(model=>model.manufacturerSku).sort(),['20UD001','9VH68EA']);
+  assert.equal((await f.get('/api/models?level=bogus&limit=200')).body.total,3);
+  const stats = (await f.get('/api/models?limit=1&stats=1')).body.stats;
+  assert.equal(stats.platform,1);
+  assert.equal(stats.sku,2);
+  assert.equal(stats.byBrand.lenovo.platform,1);
+  assert.equal(stats.byBrand.lenovo.sku,1);
+  assert.equal(stats.byBrand.hp.sku,1);
 });
 
 test('new manufacturer models and model comments survive restart without persisting serial, warranty or factory configuration', async t=>{
@@ -1654,4 +1722,43 @@ test('background concurrency is bounded and shutdown saves partial progress with
   await f.reopen();assert.equal(signal.aborted,true);
   const saved=(await f.get(`/api/models/${a.model.id}/enrichment?key=${a.enrichment.key}`)).body;
   assert.equal(saved.enrichment.pending,false);assert.match(saved.model.cpuTim,/PTM/);assert.equal(started,1);
+});
+
+test('identify and config expose boardDocuments, boardNumber, biosKeys, diagnosticCodes and globalWarrantyUrl', async t=>{
+  const f=await fixture(t,{resolver:async()=>({device:{displayName:'Fixture Board Laptop',modelCode:'FBL-01',manufacturerSku:'FBLSKU1'},warranty:{status:'unknown',endDate:null,coverages:[]}})});
+  await f.setModels([{id:'fixture-board-1',brandId:'lenovo',displayName:'Fixture Board Laptop',modelCode:'FBL-01',manufacturerSku:'FBLSKU1',
+    boardNumber:'NM-D562',boardRevision:'Rev 1.0',
+    boardDocuments:[{title:'NM-D562 Schematic (Backup 1)',kind:'schematic',url:'https://docs.example/nm-d562.pdf'}],
+    biosKeys:{setup:'F1',bootMenu:'F12'},
+    diagnosticCodes:[{code:'010288',description:'Computer display error',sourceUrl:'https://docs.example/diag'}]}]);
+  const cfg=(await f.get('/api/config')).body;
+  const acer=cfg.brands.find(b=>b.id==='acer');
+  assert.equal(acer.warrantyUrl,'https://www.acer.com.cn/zbcx');
+  assert.equal(acer.globalWarrantyUrl,'https://service.acer.com/warranty/en/US');
+  const idRes=(await f.post('/api/identify',{serialNumber:unknownSerial,brandId:'lenovo'})).body;
+  assert.equal(idRes.status,'matched');
+  assert.equal(idRes.model.boardNumber,'NM-D562');
+  assert.equal(idRes.model.boardRevision,'Rev 1.0');
+  assert.equal(idRes.model.boardDocuments.length,1);
+  assert.deepEqual(idRes.model.biosKeys,{setup:'F1',bootMenu:'F12'});
+  assert.equal(idRes.model.diagnosticCodes.length,1);
+});
+
+test('SKU records inherit parent platform board/image/resource evidence without leaking TIM', async t=>{
+  const f=await fixture(t);
+  await f.setModels([
+    {id:'fixture-parent-1',brandId:'lenovo',displayName:'ThinkPad T14 Gen 4',modelCode:'21HD',machineTypes:['21HD'],
+      cpuTim:'PTM7950',invertedMotherboard:false,boardNumber:'NM-E821',biosKeys:{setup:'F1',bootMenu:'F12'},
+      boardDocuments:[{title:'NM-E821 Schematic',kind:'schematic',url:'https://docs.example/e821.pdf'}],
+      images:[{kind:'battery',url:'https://images.example/t14g4-batt.jpg',caption:'Battery'}]},
+    {id:'fixture-sku-child-1',brandId:'lenovo',displayName:'ThinkPad T14 Gen 4 / 21HD0001CD',modelCode:'21HD',manufacturerSku:'21HD0001CD',machineTypes:['21HD']}
+  ]);
+  const res=(await f.get('/api/models/fixture-sku-child-1')).body;
+  assert.equal(res.model.parentPlatform.id,'fixture-parent-1');
+  assert.equal(res.model.boardNumber,'NM-E821');
+  assert.equal(res.model.invertedMotherboard,false);
+  assert.deepEqual(res.model.biosKeys,{setup:'F1',bootMenu:'F12'});
+  assert.equal(res.model.boardDocuments.length,1);
+  assert.equal(res.model.images.length,1);
+  assert.equal(res.model.cpuTim,null);
 });

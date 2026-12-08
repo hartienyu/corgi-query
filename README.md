@@ -1,106 +1,148 @@
-# 柯基查询
+# 柯基查询 / Corgi Query
 
-简洁的笔记本维修资料查询网站，原生 HTML/CSS/JavaScript 前端，Node.js HTTP 服务与 SQLite 文字留言。Node 服务无需安装 npm 运行依赖；官方 PDF 文字提取使用 Poppler 的 `pdftotext`。
+[简体中文](#简体中文) | [English](#english)
 
-首页只显示名称、序列号、品牌和查询按钮。输入时提供品牌候选；品牌未知时保留序列号并提示选择。确认具体型号后才展示资料与该型号的维修补充。支持桌面和手机。
+---
 
-## 本地运行
+<a id="简体中文"></a>
+## 简体中文
 
-需要 Node.js 22.16 或更新版本。Linux 可通过系统软件源安装 `poppler-utils`；Windows 可将 Poppler 的 `pdftotext` 放入 PATH，或用私有环境变量 `PDFTOTEXT_BIN` 指定程序路径。未安装时仍能读取官方 HTML 规格，PDF 提取会保留未知字段。
+**柯基查询（Corgi Query）** 是一个轻量、无第三方 npm 运行依赖的笔记本电脑维修资料与保修查询 Web 应用。前端采用原生 HTML / CSS / JavaScript（支持桌面与移动端），后端基于 Node.js 22+ 原生 HTTP 服务与内置 `node:sqlite`。
 
+### 核心特性
+
+- **极简查询入口**：首页仅保留序列号/型号输入、品牌选择与查询按钮；留空点击查询即可按品牌或全库浏览平台/SKU 机型。
+- **多维维修资料**：覆盖 CPU/GPU 导热材料、内存与 SSD 物理插槽总数及规格、主板正/倒装实证、BIOS 进入与启动快捷键、官方诊断码、精准板号与多源原理图 / 点位图 / BIOS 链接、官方手册与 iFixit 社区拆机指南。
+- **低内存十万级目录索引**：自动将 `catalog.json` 构建为本地 SQLite 字节偏移索引（`catalog-index.sqlite`），支持 14 万+ 机型与 SKU 毫秒级检索，进程常驻内存可控；SKU 自动继承父平台拆机与主板资料而不串用单机导热用料。
+- **多厂商序列号识别与保修核验**：内置联想（国行 + 海外回退）、惠普（国行 + 海外回退）、宏碁（海外匿名型号识别）、技嘉（公开快速查保）及戴尔（TechDirect OAuth2 凭据可选）适配器，其余品牌提供大陆/海外双官网直达入口。详见 [厂商保修接入说明](docs/warranty-channels.md)。
+- **隐私优先设计**：序列号仅用于当次厂商查询，**不落盘、不写日志、不进本站 URL 或浏览器存储**；官网带参跳转链接仅在客户端构造。
+- **开放式维修补充**：按型号隔离的纯文字维修留言板，支持匿名/昵称发布、编辑、软删除与撤销（保留私有修订历史）。
+
+### 快速开始
+
+#### 环境要求
+- **Node.js >= 22.16**（使用内置 `node:sqlite`，无需 `npm install`）
+- 可选：Poppler `pdftotext`（Linux 安装 `poppler-utils`，Windows 放入 `PATH` 或配置 `PDFTOTEXT_BIN`，用于官方 PDF 规格解析）
+
+#### 1. 获取源码与配置
 ```sh
+git clone https://github.com/hartienyu/corgi-query.git
+cd corgi-query
 cp .env.example .env
-npm start
 ```
 
-在 `.env` 中把 `DATA_DIR` 设置为源码目录以外的私有绝对路径。没有设置时，程序使用源码目录旁的 `corgi-query-private` 文件夹。浏览器打开本机 3000 端口。
+在 `.env` 中将 `DATA_DIR` 设置为源码目录外的私有目录（默认使用同级 `../corgi-query-private`）。
+
+#### 2. 从 GitHub Releases 下载数据库
+
+本仓库仅存放源码，完整机型资料库（`catalog.json`）通过 **GitHub Releases** 独立分发：
 
 ```sh
+mkdir -p "$DATA_DIR"
+# 下载最新 Release 中的 catalog.vXX.json.gz 与 SHA256SUMS.txt 后校验并解压：
+gzip -dc catalog.v74.json.gz > "$DATA_DIR/catalog.json"
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
+
+> 空资料库也可直接启动，系统不会虚构任何硬件或保修字段。
+
+#### 3. 启动与校验
+```sh
+npm start
+# 浏览器访问 http://127.0.0.1:3000
+
+# 运行单元测试与隐私检查
 npm test
 npm run check
 npm run check:privacy
 ```
 
-数据和部署设置不随源码分发。空资料库可以正常运行，不会用虚构材料填补空缺。
+### 私有运行目录（`DATA_DIR`）说明
 
-## 私有运行资料
+| 文件 | 说明 |
+|---|---|
+| `catalog.json` | 静态型号资料库（顶层 `models` 数组，从 GitHub Releases 获取） |
+| `catalog-index.sqlite` | 自动生成的本地只读目录索引（目录更新时自动重建） |
+| `providers.json` | 可选，自定义品牌列表与官方保修入口 |
+| `serial-index.json` | 可选，仅存 HMAC 指纹映射（禁止明文序列号） |
+| `.serial-key` | 自动生成的本地 HMAC 密钥，严禁公开 |
+| `comments.sqlite` | 公开型号别名、在线补充缓存及维修补充留言 |
+| `contributions.sqlite` | 经 Ed25519 签名验证的外部研究提交记录 |
 
-将下列文件放进 `DATA_DIR`，或使用同名环境变量指定其他路径。更新 JSON 文件后，下次请求会读取新内容。
+### 部署方式
 
-- `catalog.json`：顶层 `models` 数组，保存型号资料。
-- `providers.json`：顶层 `brands` 数组，每项包含 `id` 和官方保修入口 `warrantyUrl`。
-- `serial-index.json`：可选的 `mappings` 数组，每项包含 `fingerprint`、`brandId`、`modelId`。不能存放明文序列号。
-- `.serial-key`：启动时生成的 HMAC 密钥，只留在私有数据目录；备份序列号映射时应一并保管。
-- `comments.sqlite` 及其 WAL 文件：保存公开型号身份、搜索别名，以及按型号保存、发布即显示的文字留言。
+- **Linux 原生部署**：将源码放至 `/opt/corgi-query`，私有数据放至 `/var/lib/corgi-query`，参考 [deploy/corgi-query.service](deploy/corgi-query.service) 与 [deploy/nginx.example.conf](deploy/nginx.example.conf) 通过反向代理提供 HTTPS。
+- **Docker Compose**：在源码目录外准备 `DATA_PATH` 后运行 `docker compose up -d --build`（仅绑定回环端口，需前置 HTTPS 反向代理）。
+- **外部研究数据提交**：`/contribute.html` 与 `/api/data/{export,preview,push}` 支持使用 OpenSSH Ed25519 私钥在客户端本地签名提交批次更新（需配置 `CONTRIBUTOR_PUBLIC_KEY_PATH` 与 `APP_ORIGIN`）。
 
-型号字段包括：`id`、`brandId`、`displayName`、`modelCode`、可选厂商产品编号 `manufacturerSku`、`year`、`configurationScope`、`cpuTim`、`gpuTim`、`invertedMotherboard`、`batteryConnector`、`memorySlotsTotal`、`ssdSlotsTotal`、`memoryType`、`ssdType`、`warrantyUrl`、`sources`、`resources`、`images`、`verificationStatus`。
+---
 
-未知的材料、结构和插槽数使用 `null`，不能填为“无”或 0。插槽字段表示总数，内存板载情况应在配置范围中注明。型号配置和材料来源必须对齐；原厂参考不等于维修后的实际用料。
+<a id="english"></a>
+## English
 
-`batteryConnector` 可以是短标签，或含 `label`、`description`、`imageUrl`、`animationUrl` 的对象。没有对应型号资料时不生成操作方向。
+**Corgi Query** is a lightweight, zero-runtime-dependency web application for looking up laptop repair documentation, hardware specifications, and official warranty status. It pairs a vanilla HTML/CSS/JavaScript frontend (desktop & mobile friendly) with a Node.js 22+ HTTP server backed by built-in `node:sqlite`.
 
-`sources` 和 `resources` 中每条资料可包含 `title`、HTTPS `url`、`kind`、`timestamp`、`reviewedAt` 和 `scope`；`images` 包含 `kind`、HTTPS `url`、`caption`。配图类别为 `screws`、`cables`、`battery`、`thermal`。只使用具备展示权限的资料。
+### Key Features
 
-品牌 ID：`asus`、`lenovo`、`dell`、`hp`、`apple`、`acer`、`msi`、`xiaomi`、`mechrevo`、`gigabyte`、`razer`、`other`。
+- **Focused Lookup UI**: Minimal home screen with serial/model search, brand selector, and instant catalog browsing (platform vs. SKU hierarchy) when submitted empty.
+- **Comprehensive Repair Data**: CPU/GPU factory thermal materials (TIM), physical RAM/SSD slot totals & form factors, inverted motherboard verification, BIOS/boot keys, official diagnostic codes, verified motherboard numbers with multi-source schematics/boardviews/BIOS links, official manuals, and iFixit teardown guides.
+- **Low-Memory 140k+ Catalog Indexing**: Automatically indexes `catalog.json` into a local SQLite byte-offset store (`catalog-index.sqlite`) for fast lookups with bounded RSS; SKU entries inherit parent platform board/image/resource data without leaking SKU-specific TIM.
+- **Multi-OEM Serial & Warranty Adapters**: Built-in adapters for Lenovo (CN + Global fallback), HP (CN + Global fallback), Acer (Global anonymous model/SKU lookup), GIGABYTE (public quick check), and Dell (optional TechDirect OAuth2 credentials), plus direct CN/Global warranty portals for all 12 supported brands. See [Warranty Channels](docs/warranty-channels.md).
+- **Privacy-First Architecture**: Serial numbers are used strictly for live OEM lookups and are **never persisted, logged, stored in browser storage, or placed in app URLs**. Parameterized official warranty links are constructed client-side only.
+- **Open Repair Notes**: Per-model plain-text repair comments supporting optional nicknames, edits, soft deletes, and undo with private revision history.
 
-## 序列号识别边界
+### Quick Start
 
-格式规则只能产生品牌候选，不代表型号或保修已被厂商验证。确认品牌后，服务向对应厂商查询设备身份和保修；成功时直接显示匹配结果。查询失败时保留序列号并显示具体状态，同时提供该品牌全部型号资料和可选关键词筛选，列表没有条数上限或分页。浏览列表不等于识别当前设备；这类结果明确标为“未核对当前设备”，不显示先前设备的保修，用户可返回列表。未输入序列号时不显示资料列表。
+#### Requirements
+- **Node.js >= 22.16** (uses built-in `node:sqlite`; no `npm install` needed)
+- Optional: Poppler `pdftotext` (`poppler-utils` on Linux, or `PDFTOTEXT_BIN` on Windows) for official PDF specification extraction
 
-内置 `providers/lenovo.mjs` 接入联想大陆支持网站公开使用的型号、保修和出厂配置查询路径。三项查询并行，配置行必须与已验证的完整机器型号一致。只展示已安装的 CPU、GPU、内存、存储，以及明确返回的内存接口总数；容量或硬盘接口数不能推算 SSD 槽数。出厂配置不代表用户升级后的现状。
+#### 1. Clone & Configure
+```sh
+git clone https://github.com/hartienyu/corgi-query.git
+cd corgi-query
+cp .env.example .env
+```
 
-`providers/hp.mjs` 使用惠普官网的匿名序列号身份查询，校验返回序列号，按准确产品编号匹配资料。型号查询成功不代表保修日期也已取得：惠普保修日期请求需要官网验证时，保留已识别型号，显示“保修：官网查看”，不编造日期。技嘉新增公开快速保修查询适配器，已验证匿名未找到响应，仍待有效实机成功验收。戴尔新增正式 TechDirect API 适配器，需要厂商批准并配置私有环境凭据；没有授权时不发请求。其他品牌保留官方入口，未取得可用渠道时返回 `not_configured`。这些公开网站路径不是厂商承诺稳定的第三方 API，发生变动时需要维护；失败、验证页和限流不伪装成匹配。
+Set `DATA_DIR` in `.env` to a private directory outside the source checkout (defaults to `../corgi-query-private`).
 
-完整的逐品牌情况、官方入口和申请条件见 [厂商保修接入说明](docs/warranty-channels.md)。雷蛇已加入品牌与独立维护的官方型号目录，目录条目不表示已取得材料或自动保修日期。
+#### 2. Download the Database from GitHub Releases
 
-可使用私有环境变量 `RESOLVER_MODULE` 指向自建接入模块，导出异步 `identify({serialNumber, brandId, signal})`，返回 `{device, warranty}` 或明确的失败状态。`device` 包含 `displayName`、`modelCode`、可选 `machineType`、不含序列号的 `productUrl`；也可返回严格核实后的 `modelId`。`warranty` 包含硬件保修状态和起止日期，以及分别标记 `base`、`extension`、`service` 的服务条目。软件咨询有效期不得充当硬件保修截止日期。
+Source code and catalog data are distributed separately. Download the latest `catalog.v*.json.gz` and `SHA256SUMS.txt` from **GitHub Releases**:
 
-维修资料按本地优先处理，逐项补充空缺的 CPU/GPU 材料、内存和 SSD 总槽数、槽位规格，以及官方规格和手册链接。材料来源为联想官方 Thermal Grease Matrix；联想规格按准确平台读取 PSREF 官方 HTML/PDF，其他支持品牌可读取已有明确型号关联的官方规格文件。手册通过官方型号文档目录发现并验证链接；国际目录未找到时，自动按公开机器类型和型号检索联想中国知识库，核对文章的适用型号后提供实际 PDF 或官方文章入口。共享指南只建立手册关联，不从相近名称或未经核实的 PDF 继承规格。来源无法访问、身份不明确或配置分支的插槽数量不一致时保留未知。SSD 槽数与独立 HDD 仓分别计数。补全只接收公开品牌、型号、产品编号、机器类型和目录提示，不接收序列号、保修或单机配置。
+```sh
+mkdir -p "$DATA_DIR"
+gzip -dc catalog.v74.json.gz > "$DATA_DIR/catalog.json"
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
 
-iFixit 社区指南通过其公开 API 按完整型号检索，设备分类与指南分类必须准确对应，最多展示两条原文链接。指南与官方手册分别补充、缓存；社区指南不提供原厂用料、槽位数量或官方规格字段，也不跨 SKU 传播。只保存标题、链接、作者和适用范围，不复制教程步骤或图片；折叠来源区保留 iFixit 及 CC BY-NC-SA 3.0 许可链接。资料使用遵循 https://www.ifixit.com/Info/Licensing；商业使用许可按该页面另行办理。请求只包含公开型号信息，不发送 SN、保修或单机配置。接口失败时保留官方查询结果和已有本地资料。
+> The server also runs cleanly with an empty catalog and never fabricates missing hardware or warranty data.
 
-无机器类型代码的型号也可按完整平台名称或 PSREF key 精确匹配官方导热矩阵；仅标点、空格和厂商前缀可归一化，代次、加号和 AMD/Intel 等配置区别保留，所有匹配行材料必须一致。有机器类型时始终以该代码为准，不回退到相近名称。已有官方维修 PDF 优先直读，并再次核对正文适用型号；新发现的官方链接可在同一次补充任务中交给手册解析器。手册只标 a/b 等区域而没有芯片对应关系时，不填入 CPU/GPU 材料。官方来源也未覆盖的字段保持未知。
+#### 3. Run & Verify
+```sh
+npm start
+# Open http://127.0.0.1:3000
 
-联网结果和官方链接缓存到私有 SQLite 的 `model_enrichments` 表，重启后保留；同一精确身份并发合并。材料完整但规格或手册缺失仍会补充；只取得链接也会保存。版本未变的完整结果直接复用，未找到的结果24小时后重试，临时失败60秒后重试。首次响应最多等待4秒，仍在运行的补充任务在后台继续，默认最多25秒、同时最多4个任务。部分结果立即保存；网页通过仅包含公开型号身份哈希的接口获取进度，不重复查询 SN，完成后自动更新已有页面。新查询或离开页面时停止前端轮询。官方中国用户指南中的中文规格表须独立核对 PDF 适用型号和条件配置；只采用明确且各配置一致的数量，保留尺寸与 PCIe 可选范围。官方维修目录还可发现维修手册和准确型号下的导热用料表；未注明 CPU/GPU 对应关系的区域字母不自动映射为芯片。PDF 上限20 MB，超时或拒绝访问保留已有结果。型号详情请求也可补资料，列表和评论请求不会批量联网。已有本地数字、规格和链接优先；0个插槽仅在官方明确说明无插槽时使用。官方维修材料的完整来源和适用范围保留在折叠资料中。
+# Run tests, syntax checks, and privacy audit
+npm test
+npm run check
+npm run check:privacy
+```
 
-维修资料按完整型号代码、准确厂商产品编号或唯一、明确覆盖全系列的 `machineTypes` 映射。若官网型号名称不同，还可通过同键 PSREF 产品页、正文已核对的官方规格文件及其来源证据，唯一关联到本地通用平台；歧义、限定 SKU 或机器类型冲突时拒绝关联。平台缓存仅共享已核实的内存和 SSD 规格，不传播某个机器类型的导热材料。不得给限定 GPU 的资料随意增加整族机器类型。厂商已识别、而资料库未收录的型号仍显示设备身份与保修，未知维修字段留空；其通用型号元数据及准确名称、产品代码别名保存在私有 SQLite 中，重启后仍可按名称或完整型号码搜索。原动态型号合并进已有资料时，通过严格身份别名关联原留言，保留所有旧留言记录；同一别名有歧义时不混合留言。不保存序列号和保修原始响应，不使用示例序列号硬编码识别。
+### Private Runtime Directory (`DATA_DIR`)
 
-保修明细区分标准保修、延保和其他服务，显示厂商返回的部件、人工与上门服务差异，官方查询入口在新标签页打开。仓库不包含厂商凭据、真实映射、用户序列号、资料库或部署域名。
+| File | Purpose |
+|---|---|
+| `catalog.json` | Static laptop & motherboard catalog (from GitHub Releases) |
+| `catalog-index.sqlite` | Auto-generated local SQLite byte-offset index |
+| `providers.json` | Optional custom brand/warranty URL overrides |
+| `serial-index.json` | Optional HMAC-fingerprint serial mappings (no plaintext SNs) |
+| `.serial-key` | Auto-generated local HMAC key (keep private) |
+| `comments.sqlite` | Public model aliases, enrichment cache, and repair notes |
+| `contributions.sqlite` | Signed Ed25519 external research submissions |
 
-## 文字留言
+### Deployment & Contributions
 
-查询框留空后点击查询可直接浏览型号；选择品牌时列出该品牌，品牌保持自动时列出全部已收录型号。型号列表不限条数，关键词在当前品牌范围内筛选。苹果品牌提供官方保修入口及外部目录中的 MacBook 型号和规格资料；没有厂商接口授权时不伪造苹果序列号保修结果。
-
-联想官网配置接口明确返回的内存物理插槽总数，可按公开型号身份和具体 SKU 保存到私有 `model_configuration_facts`，以后按型号查询及重启后仍可读取。型号页面注明已核对配置；不同配置的数量冲突时保持区分。平台规格优先，已装内存条数和容量不用于推算槽数。此表只保存数量、公开型号关联、无 SN 的官方来源与核对时间，不保存序列号、出厂配置原文或保修响应。
-
-留言按型号隔离，默认显示最近两条；发布可填写昵称，空白默认为访客。所有访客均可编辑、删除或撤销本次删除，无需登录或作者认证。删除采用软删除，修改前的内容保存在私有修订表中；列表不显示已删除内容。纯文字、无需审核，不支持图片。本版本不包含更多留言独立页面。服务端限制长度、提交频率与跨来源写入，前端使用纯文本呈现内容。留言数据库保存在私有目录，重启不会丢失。
-
-序列号用于本次厂商查询，不写入留言数据库、浏览器存储、本站访问 URL 或应用请求日志。接口响应不回显序列号。点击官网保修或官网配置时，浏览器在官方域名的链接中携带当前序列号，直接打开对应设备；该链接仅在客户端生成。按需登记识别时使用私有 HMAC 指纹。
-
-## 在 Linux 服务器部署
-
-可使用 GCP、Azure 或其他支持 Node.js 的 Linux VM。
-
-原生部署将源码置于 `/opt/corgi-query`，创建独立的 `corgi-query` 服务用户，将私有资料置于 `/var/lib/corgi-query`。安装 `deploy/corgi-query.service` 前核对本机 Node.js 路径；私有环境配置置于 `/etc/corgi-query/app.env`。服务只监听回环地址，由反向代理提供 HTTPS。
-
-`deploy/nginx.example.conf` 是不含站点身份的反向代理模板。实际域名、证书、原站回退设置、服务器地址和 DNS 配置应保存在服务器配置中，不能提交到此仓库。先在临时入口验证，再切换正式解析，保留旧部署以便回退。
-
-也可使用 Docker：在源码目录外准备私有数据路径，通过私有环境变量设置 `DATA_PATH`，然后运行 `docker compose up -d --build`。数据目录需允许容器的 node 用户读写。容器只向回环地址映射端口，仍需 HTTPS 反向代理。
-
-如果由受信任的反向代理提供客户端地址，开启 `TRUST_PROXY`，并由该代理覆盖 `X-Forwarded-For`。需要限制写入来源时，在私有配置中设置 `APP_ORIGIN` 为正式站点来源。
-
-发布前可给隐私检查追加 `--forbid-string`，检查实际部署标识是否误入源码；真实值只作为命令参数传入，不能写进脚本或文档。
-
-## 外部研究资料提交
-
-`/contribute.html` 提供 JSON 预检、提交和当前公开型号资料导出。使用专用 OpenSSH Ed25519 格式私钥在浏览器本地签名，也可由具备 HTTP 执行能力的客户端提交。它不建立 SSH 登录，不授予系统命令、代码、留言、序列号或保修记录权限。纯搜索聊天环境需要先输出更新 JSON，再由用户或浏览器操作工具提交。
-
-私有配置 `CONTRIBUTOR_PUBLIC_KEY_PATH` 指定可信公钥文件，默认读取 `DATA_DIR/contributor.pub`；缺失时关闭写入。`APP_ORIGIN` 必须设置为站点来源，签名绑定该来源、请求操作、毫秒时间戳、随机 nonce 和正文 SHA-256。私钥只交给持有人，不上传到服务器、不写入 Git 或浏览器存储。删除可信公钥文件即可停止后续写入，密钥不会自动轮换。
-
-导出接口 `/api/data/export` 合并原静态资料、准确型号下的已缓存补充、已学到的型号及研究提交，保留原始来源说明。它不查询新的 SN，不输出留言、保修响应、认证状态或凭据；更新格式、字段类型和来源结构一并包含在 JSON 中。
-
-提交 `/api/data/preview` 或 `/api/data/push`，请求头为 `X-Corgi-Timestamp`、`X-Corgi-Nonce`、`X-Corgi-Content-SHA256`、`X-Corgi-Signature`。签名对象为 UTF-8 文本，每项独占一行并保留末尾换行：`corgi-query-data-v1`、站点来源、毫秒时间戳、nonce、`preview` 或 `push`、正文 SHA-256。签名使用 Ed25519，原始 64 字节签名编码为 Base64。服务器先认证头部再接收正文，nonce 不可复用，时间窗口为十分钟；请求上限每批 8 MB、500 个型号。
-
-每个字段必须有准确范围和来源关联。默认填补缺失值，修改现有值必须在 `expected` 中准确提供原值；单批出现冲突或无效记录时整体拒绝。新增型号需要完整身份和身份来源，不允许删除型号、重新定义已有身份、清空字段或自标已核实。来源和结构检查不等于独立事实核验，外部资料统一保留为参考状态。诊断码、BIOS按键、主板文档目前先存研究记录并随导出提供，主页尚未增加这些栏目。
-
-提交单独保存在私有 `contributions.sqlite`，不覆盖源目录或原静态 JSON。型号查询会立即合并已接纳记录；数据库事务保留批次原文、签名者指纹和更新前内容，重复批次可识别，重启后仍保留。更新此版本应备份该数据库，回退源码时不恢复或删除资料表。
+- **Linux / systemd**: Place source in `/opt/corgi-query` and private data in `/var/lib/corgi-query`. Use [deploy/corgi-query.service](deploy/corgi-query.service) and [deploy/nginx.example.conf](deploy/nginx.example.conf) behind an HTTPS reverse proxy.
+- **Docker Compose**: Set `DATA_PATH` outside the repository and run `docker compose up -d --build` (binds to loopback only; place behind an HTTPS reverse proxy).
+- **Signed Research Contributions**: `/contribute.html` and `/api/data/{export,preview,push}` accept OpenSSH Ed25519 client-signed JSON batches when `CONTRIBUTOR_PUBLIC_KEY_PATH` and `APP_ORIGIN` are configured.

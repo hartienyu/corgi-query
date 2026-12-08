@@ -1,20 +1,20 @@
 # 厂商保修接入情况
 
-核对日期：2026-11-02。这里区分“能打开官方页面”“能识别型号”“能自动返回保修日期”。它们不是同一能力。本文不包含厂商凭据、用户序列号或部署设置。
+核对日期：2026-12-08。这里区分“能打开官方页面”“能识别型号”“能自动返回保修日期”，并区分中国大陆与海外渠道。它们不是同一能力。本文不包含厂商凭据、用户序列号或部署设置。
 
-| 品牌 | 本站自动查询情况 | 官方入口与限制 |
-| --- | --- | --- |
-| 联想 | 已接通型号、保修日期、出厂配置 | [大陆支持官网](https://newsupport.lenovo.com.cn/guardeploySearch.html)，公开网站接口可能变动 |
-| 技嘉 | 试接适配器已实现；服务器访问返回 HTTP 403，当前回退官网 | [快速保修查询](https://www.gigabyte.cn/Support/Consumer/Warranty/Check)，官方明确无需注册或登录；其他访问环境曾返回 `status:0,data:null`，不能据此认定服务器已接通 |
-| 惠普 | 已接通型号；未自动取得保修日期 | [官方保修页](https://support.hp.com/cn-zh/check-warranty)，已测试的保修请求要求官网验证 |
-| 戴尔 / 外星人 | 正式 API 适配器已实现，未配置授权 | [官方保修页](https://www.dell.com/support/contractservices/zh-cn/)；需 TechDirect 审核并开通 Warranty Management API，未获密钥时不发请求 |
-| 华硕 / ROG | 官方页面查询 | [保修查询](https://www.asus.com.cn/support/warranty-status-inquiry/)，当前网页调用 reCAPTCHA Enterprise |
-| 苹果 | 官方页面查询 | [保障状态](https://checkcoverage.apple.com/?locale=zh_CN)，尚未接通本站自动查询 |
-| 雷蛇 | 新增品牌、官方型号目录及支持链接；保修未自动接通 | [官方支持](https://mysupport.razer.com/app/warranty-support/)，服务器请求转浏览器检查页，普通浏览器可打开；未验证出可靠的匿名保修接口 |
-| 宏碁 | 官方页面查询 | [大陆保修入口](https://www.acer.com.cn/ac/zh/CN/content/servicequery)，尚未核实可供本站使用的返回接口 |
-| 微星 | 官方账号页面查询 | [保修服务](https://account.msi.com/zh-Hans/services/warranty-book)，未接通后台接口 |
-| 小米 / REDMI | 官方服务入口 | [小米服务](https://www.mi.com/service)，未接通后台保修日期查询；驱动页识别型号不等于查到保修 |
-| 机械革命 | 官方小程序查询 | [官方说明与二维码](https://www.mechrevo.com/cn/policy)，通过“机械革命服务”绑定设备查看权益 |
+| 品牌 | 本站自动查询情况 | 中国大陆官方入口 | 海外 / 国际官方入口与限制 |
+| --- | --- | --- | --- |
+| 联想 | 已接通国行+海外型号与保修日期（国行未命中或缺失保修时自动回退海外 `pcsupport.lenovo.com` `getIbaseInfo`）及国行出厂配置 | [大陆支持官网](https://newsupport.lenovo.com.cn/guardeploySearch.html) | [国际保修查询](https://pcsupport.lenovo.com/us/en/warranty-lookup)，已实测自动返回海外保修日期与服务明细 |
+| 技嘉 | 试接适配器已实现；服务器访问大陆/全球入口均返回 HTTP 403，当前回退官网 | [大陆快速保修查询](https://www.gigabyte.cn/Support/Consumer/Warranty/Check) | [国际保修查询](https://www.gigabyte.com/Support/Consumer/Warranty)，官方明确无需注册或登录 |
+| 惠普 | 已接通型号（国行 `cn-zh` 未命中 204 时自动回退海外 `us-en`）；保修日期需官网验证，客户端带参直达结果页 | [大陆官方保修页](https://support.hp.com/cn-zh/check-warranty) | [国际官方保修页](https://support.hp.com/us-en/check-warranty)，客户端可携带型号/SN 跳转 |
+| 戴尔 / 外星人 | 正式 API 适配器已实现（未配置授权）；客户端输入 7 位 Service Tag 时支持带参直达官网概览页 | [大陆官方保修页](https://www.dell.com/support/contractservices/zh-cn/) | [国际支持页](https://www.dell.com/support/home/en-us)；需 TechDirect 审核开通 Warranty Management API |
+| 华硕 / ROG | 官方页面查询（主站调用 reCAPTCHA Enterprise；欧洲 RMA 入口对云主机 IP 触发 429 限流） | [大陆保修查询](https://www.asus.com.cn/support/warranty-status-inquiry/) | [国际保修查询](https://www.asus.com/support/warranty-status-inquiry/) |
+| 苹果 | 官方页面查询 | [大陆保障状态](https://checkcoverage.apple.com/?locale=zh_CN) | [国际保障状态](https://checkcoverage.apple.com/?locale=en_US) |
+| 雷蛇 | 官方页面查询（服务器请求触发浏览器检查页） | [官方支持](https://mysupport.razer.com/app/warranty-support/) | 同左（全球统一入口） |
+| 宏碁 | 已接通全球匿名型号识别（`service.acer.com` `/api/asset/validate`，支持 22 位 SN 与 11 位 SNID）及海外支持区域保修；国行保修回退官网验证 | [大陆保修入口](https://www.acer.com.cn/zbcx)（旧 `/ac/zh/CN/content/servicequery` 已 404） | [国际保修查询](https://service.acer.com/warranty/en/US) |
+| 微星 | 官方账号页面查询 | [大陆保修服务](https://account.msi.com/zh-Hans/services/warranty-book) | [国际保修服务](https://account.msi.com/en/services/warranty-book) |
+| 小米 / REDMI | 官方服务入口（驱动页识别型号不等于查到保修） | [小米服务](https://www.mi.com/service) | [国际保修支持](https://www.mi.com/global/support/warranty/) |
+| 机械革命 | 官方小程序查询（仅中国大陆） | [官方说明与二维码](https://www.mechrevo.com/cn/policy) | 暂无独立海外保修入口 |
 
 ## 戴尔正式接入
 
