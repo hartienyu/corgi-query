@@ -53,19 +53,22 @@
   function officialUrl(brandId, fallback, kind = 'warranty') {
     const serial = normalizedSerial();
     if (brandId === 'lenovo' && /^[A-Z0-9]{6,20}$/.test(serial)) {
+      if (kind === 'global_warranty') return `https://pcsupport.lenovo.com/us/en/warranty-lookup`;
       const page = kind === 'configuration' ? 'deviceDeploy' : 'deviceGuarantee';
       const url = new URL(`https://newsupport.lenovo.com.cn/${page}.html`);
       url.searchParams.set('fromsource', page); url.searchParams.set('selname', serial);
       return url.href;
     }
-    if (kind === 'warranty' && brandId === 'dell' && /^[A-Z0-9]{7}$/.test(serial)) {
-      return `https://www.dell.com/support/home/zh-cn/product-support/servicetag/${encodeURIComponent(serial)}/overview`;
+    if ((kind === 'warranty' || kind === 'global_warranty') && brandId === 'dell' && /^[A-Z0-9]{7}$/.test(serial)) {
+      const locale = kind === 'global_warranty' ? 'en-us' : 'zh-cn';
+      return `https://www.dell.com/support/home/${locale}/product-support/servicetag/${encodeURIComponent(serial)}/overview`;
     }
     const hp = state.device?.officialWarranty;
-    if (kind === 'warranty' && brandId === 'hp' && hp && /^[A-Z0-9]{10,15}$/.test(serial) &&
+    if ((kind === 'warranty' || kind === 'global_warranty') && brandId === 'hp' && hp && /^[A-Z0-9]{10,15}$/.test(serial) &&
         /^\d{3,20}$/.test(hp.seriesId) && /^\d{3,20}$/.test(hp.modelId) &&
         /^[a-z0-9][a-z0-9.-]{0,199}$/.test(hp.slug) && !hp.slug.includes('..') && /^[A-Z0-9]{6,16}$/.test(hp.sku)) {
-      const url = new URL(`https://support.hp.com/cn-zh/warrantyresult/${hp.slug}/${hp.seriesId}/model/${hp.modelId}`);
+      const locale = kind === 'global_warranty' ? 'us-en' : 'cn-zh';
+      const url = new URL(`https://support.hp.com/${locale}/warrantyresult/${hp.slug}/${hp.seriesId}/model/${hp.modelId}`);
       url.searchParams.set('sku', hp.sku); url.searchParams.set('serialnumber', serial);
       return url.href;
     }
@@ -243,7 +246,7 @@
       if (['not_found', 'not_configured', 'provider_unavailable', 'needs_model'].includes(data.status)) {
         showMessage(data.message || '厂商查询暂时不可用，请稍后重试。', true);
         const cnUrl = officialUrl(brandId, data.warrantyUrl || brandFor(brandId)?.warrantyUrl);
-        const glUrl = data.globalWarrantyUrl || brandFor(brandId)?.globalWarrantyUrl;
+        const glUrl = officialUrl(brandId, data.globalWarrantyUrl || brandFor(brandId)?.globalWarrantyUrl, 'global_warranty');
         setLink(ui.lookupHelp, cnUrl);
         if (ui.lookupHelpGlobal) setLink(ui.lookupHelpGlobal, glUrl && glUrl !== cnUrl ? glUrl : null);
         if (brandFor(brandId)) { state.brandId = brandId; setBusy(false); await openModelPicker(version, true); }
@@ -257,7 +260,7 @@
         if (brandFor(brandId)) {
           state.brandId = brandId;
           const cnUrl = officialUrl(brandId, brandFor(brandId)?.warrantyUrl);
-          const glUrl = brandFor(brandId)?.globalWarrantyUrl;
+          const glUrl = officialUrl(brandId, brandFor(brandId)?.globalWarrantyUrl, 'global_warranty');
           setLink(ui.lookupHelp, cnUrl);
           if (ui.lookupHelpGlobal) setLink(ui.lookupHelpGlobal, glUrl && glUrl !== cnUrl ? glUrl : null);
           setBusy(false); await openModelPicker(version, true);
@@ -368,7 +371,7 @@
     for (const key of Object.keys(controllers)) { controllers[key]?.abort(); controllers[key] = null; }
     setBusy(false); showMessage('');
     const cnBackUrl = officialUrl(state.brandId, brandFor(state.brandId)?.warrantyUrl);
-    const glBackUrl = brandFor(state.brandId)?.globalWarrantyUrl;
+    const glBackUrl = officialUrl(state.brandId, brandFor(state.brandId)?.globalWarrantyUrl, 'global_warranty');
     setLink(ui.lookupHelp, cnBackUrl);
     if (ui.lookupHelpGlobal) setLink(ui.lookupHelpGlobal, glBackUrl && glBackUrl !== cnBackUrl ? glBackUrl : null);
     openModelPicker(version);
@@ -429,8 +432,13 @@
     if (type === 'discrete') return integratedMaterial || material === '无' ? null : material;
     return integratedMaterial ? '无' : material === '无' ? null : material;
   }
+  function setSpecValue(node, value) {
+    node.textContent = value;
+    node.classList.toggle('is-muted', value === '待确认');
+  }
   function renderMaterial(node, value) {
-    node.textContent = shortMaterial(value).replace(/^官方维修参考[：:]\s*/, '');
+    const text = shortMaterial(value).replace(/^官方维修参考[：:]\s*/, '');
+    setSpecValue(node, text);
   }
   function slotValue(value, type) {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return '待确认';
@@ -470,7 +478,7 @@
     ui.matchLabel.textContent = state.matchMode === 'catalog' ? '浏览型号资料 · 未核对当前设备' : state.device?.displayName && state.device.displayName !== model.displayName ? `序列号匹配 · 资料型号：${model.displayName}` : '序列号匹配';
     const primaryWarranty = officialUrl(model.brandId, state.warranty?.sourceUrl || model.warrantyUrl || brandFor(model.brandId)?.warrantyUrl);
     setLink(ui.warranty, primaryWarranty);
-    const globalWarranty = brandFor(model.brandId)?.globalWarrantyUrl;
+    const globalWarranty = officialUrl(model.brandId, brandFor(model.brandId)?.globalWarrantyUrl, 'global_warranty');
     setLink(ui.warrantyGlobal, globalWarranty && globalWarranty !== primaryWarranty ? globalWarranty : null);
     const configuration = state.matchMode === 'catalog' ? null : state.device?.configuration;
     const configurationText = [configuration?.cpu, configuration?.gpu, configuration?.memory, configuration?.storage].filter(Boolean).join(' · ');
@@ -479,9 +487,10 @@
     setLink(ui.configurationLink, state.matchMode !== 'catalog' && model.brandId === 'lenovo' ? officialUrl(model.brandId, null, 'configuration') : null);
     if (!preserveView) renderWarranty();
     renderMaterial(ui.cpu, model.cpuTim); renderMaterial(ui.gpu, gpuMaterialValue(model, configuration));
-    ui.inverted.textContent = model.invertedMotherboard === true ? '是' : model.invertedMotherboard === false ? '否' : '待确认';
-    ui.battery.textContent = connectorLabel(model.batteryConnector);
-    ui.memory.textContent = slotValue(model.memorySlotsTotal ?? configuration?.memorySlotsTotal, model.memoryType); ui.ssd.textContent = slotValue(model.ssdSlotsTotal, model.ssdType);
+    setSpecValue(ui.inverted, model.invertedMotherboard === true ? '是' : model.invertedMotherboard === false ? '否' : '待确认');
+    setSpecValue(ui.battery, connectorLabel(model.batteryConnector));
+    setSpecValue(ui.memory, slotValue(model.memorySlotsTotal ?? configuration?.memorySlotsTotal, model.memoryType));
+    setSpecValue(ui.ssd, slotValue(model.ssdSlotsTotal, model.ssdType));
     const storageConditions = typeof model.ssdType === 'string' ? model.ssdType.split(/[；;]/).filter(part => /互斥|二选一/.test(part)).join('；') : '';
     ui.slotNote.textContent = [model.memorySlotsScope ? `内存：${model.memorySlotsScope}` : '',storageConditions ? `存储布局：${storageConditions}` : ''].filter(Boolean).join(' ');
     ui.slotNote.hidden = !ui.slotNote.textContent;
@@ -520,7 +529,10 @@
       if (!link || seenDocs.has(link.href)) continue;
       seenDocs.add(link.href);
       const row = element('div', 'resource-link'), content = element('div');
-      if (doc.kind && kindLabels[doc.kind]) content.append(element('span', 'board-doc-kind', kindLabels[doc.kind]));
+      if (doc.kind && kindLabels[doc.kind]) {
+        const kindClass = doc.kind === 'schematic' ? 'kind-schematic' : doc.kind === 'boardview' ? 'kind-boardview' : (doc.kind === 'bios' || doc.kind === 'bios_dump') ? 'kind-bios' : 'kind-manual';
+        content.append(element('span', `board-doc-kind ${kindClass}`, kindLabels[doc.kind]));
+      }
       content.append(link);
       if (doc.scope) content.append(element('p', 'resource-timestamp', doc.scope));
       row.append(resourceIcon('doc'), content);
@@ -544,7 +556,10 @@
   function renderWarranty() {
     const warranty = state.matchMode === 'catalog' ? null : state.warranty;
     const labels = { active: '保修中', expired: '已过保', unknown: '状态待确认' };
-    ui.warrantySummary.textContent = state.matchMode === 'catalog' ? '保修：待官网核验' : warranty?.reasonCode === 'verification_required' ? '保修：官网查看' : warranty ? `${labels[warranty.status] || labels.unknown}${warranty.endDate ? ' · ' + warranty.endDate + ' 到期' : ''}` : '保修：暂未查到';
+    const summaryText = state.matchMode === 'catalog' ? '保修：待官网核验' : warranty?.reasonCode === 'verification_required' ? '保修：官网查看' : warranty ? `${labels[warranty.status] || labels.unknown}${warranty.endDate ? ' · ' + warranty.endDate + ' 到期' : ''}` : '保修：暂未查到';
+    ui.warrantySummary.textContent = summaryText;
+    ui.warrantySummary.classList.remove('is-active', 'is-expired', 'is-unknown');
+    ui.warrantySummary.classList.add(warranty?.status === 'active' ? 'is-active' : warranty?.status === 'expired' ? 'is-expired' : 'is-unknown');
     ui.warrantyCoverages.replaceChildren(); ui.warrantyDetails.open = false;
     const coverages = Array.isArray(warranty?.coverages) ? warranty.coverages : [];
     ui.warrantyDetails.hidden = !coverages.length;
@@ -584,8 +599,16 @@
     ui.connectorCaption.textContent = object.description || object.caption || batteryImage?.caption || '';
   }
   function renderDiagram() {
-    const item = modelImages().find(image => imageKind(image.kind) === state.imageKind);
-    ui.tabs.querySelectorAll('[role="tab"]').forEach(tab => { const active = tab.dataset.imageKind === state.imageKind; tab.setAttribute('aria-selected', String(active)); tab.tabIndex = active ? 0 : -1; });
+    const imgs = modelImages();
+    const availableKinds = new Set(imgs.map(image => imageKind(image.kind)));
+    const item = imgs.find(image => imageKind(image.kind) === state.imageKind);
+    ui.tabs.querySelectorAll('[role="tab"]').forEach(tab => {
+      const kind = tab.dataset.imageKind;
+      const active = kind === state.imageKind;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      tab.classList.toggle('has-image', availableKinds.has(kind));
+    });
     ui.diagramContent.setAttribute('aria-labelledby', `tab-${state.imageKind}`);
     ui.figure.hidden = !item; ui.diagramEmpty.hidden = Boolean(item);
     ui.diagramEmptyText.textContent = `暂无${imageLabels[state.imageKind]}配图`;

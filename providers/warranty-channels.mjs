@@ -4,13 +4,13 @@ const channels = {
   hp:{mode:'identity_only',url:'https://support.hp.com/cn-zh/check-warranty',globalUrl:'https://support.hp.com/us-en/check-warranty'},
   dell:{mode:'authorization_required',url:'https://www.dell.com/support/contractservices/zh-cn/',globalUrl:'https://www.dell.com/support/home/en-us'},
   gigabyte:{mode:'testing',url:'https://www.gigabyte.cn/Support/Consumer/Warranty/Check',globalUrl:'https://www.gigabyte.com/Support/Consumer/Warranty'},
-  asus:{mode:'official_verification',url:'https://www.asus.com.cn/support/warranty-status-inquiry/',globalUrl:'https://www.asus.com/support/warranty-status-inquiry/'},
+  asus:{mode:'testing',url:'https://www.asus.com.cn/support/warranty-status-inquiry/',globalUrl:'https://www.asus.com/support/warranty-status-inquiry/'},
   apple:{mode:'official_verification',url:'https://checkcoverage.apple.com/?locale=zh_CN',globalUrl:'https://checkcoverage.apple.com/?locale=en_US'},
   razer:{mode:'official_only',url:'https://mysupport.razer.com/app/warranty-support/',globalUrl:'https://mysupport.razer.com/app/warranty-support/'},
   acer:{mode:'identity_only',url:'https://www.acer.com.cn/zbcx',globalUrl:'https://service.acer.com/warranty/en/US'},
   msi:{mode:'official_only',url:'https://account.msi.com/zh-Hans/services/warranty-book',globalUrl:'https://account.msi.com/en/services/warranty-book'},
-  xiaomi:{mode:'official_only',url:'https://www.mi.com/service',globalUrl:'https://www.mi.com/global/support/warranty/'},
-  mechrevo:{mode:'official_app',url:'https://www.mechrevo.com/cn/policy',globalUrl:null},
+  xiaomi:{mode:'official_only',url:'https://www.mi.com/service/imei',globalUrl:'https://www.mi.com/global/verify/'},
+  mechrevo:{mode:'official_app',url:'https://www.mechrevo.com/cn/service',globalUrl:null},
 };
 
 export function warrantyChannel(brandId) {

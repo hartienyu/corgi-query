@@ -8,13 +8,13 @@
 | 技嘉 | 试接适配器已实现；服务器访问大陆/全球入口均返回 HTTP 403，当前回退官网 | [大陆快速保修查询](https://www.gigabyte.cn/Support/Consumer/Warranty/Check) | [国际保修查询](https://www.gigabyte.com/Support/Consumer/Warranty)，官方明确无需注册或登录 |
 | 惠普 | 已接通型号（国行 `cn-zh` 未命中 204 时自动回退海外 `us-en`）；保修日期需官网验证，客户端带参直达结果页 | [大陆官方保修页](https://support.hp.com/cn-zh/check-warranty) | [国际官方保修页](https://support.hp.com/us-en/check-warranty)，客户端可携带型号/SN 跳转 |
 | 戴尔 / 外星人 | 正式 API 适配器已实现（未配置授权）；客户端输入 7 位 Service Tag 时支持带参直达官网概览页 | [大陆官方保修页](https://www.dell.com/support/contractservices/zh-cn/) | [国际支持页](https://www.dell.com/support/home/en-us)；需 TechDirect 审核开通 Warranty Management API |
-| 华硕 / ROG | 官方页面查询（主站调用 reCAPTCHA Enterprise；欧洲 RMA 入口对云主机 IP 触发 429 限流） | [大陆保修查询](https://www.asus.com.cn/support/warranty-status-inquiry/) | [国际保修查询](https://www.asus.com/support/warranty-status-inquiry/) |
+| 华硕 / ROG | 试接适配器已实现（`eu-rma.asus.com` 表单 + CSRF，无验证码；住宅 IP 实测 HTTP 200，云主机 IP 触发 CloudFront 429 时自动回退官网） | [大陆保修查询](https://www.asus.com.cn/support/warranty-status-inquiry/) | [国际保修查询](https://www.asus.com/support/warranty-status-inquiry/) |
 | 苹果 | 官方页面查询 | [大陆保障状态](https://checkcoverage.apple.com/?locale=zh_CN) | [国际保障状态](https://checkcoverage.apple.com/?locale=en_US) |
 | 雷蛇 | 官方页面查询（服务器请求触发浏览器检查页） | [官方支持](https://mysupport.razer.com/app/warranty-support/) | 同左（全球统一入口） |
 | 宏碁 | 已接通全球匿名型号识别（`service.acer.com` `/api/asset/validate`，支持 22 位 SN 与 11 位 SNID）及海外支持区域保修；国行保修回退官网验证 | [大陆保修入口](https://www.acer.com.cn/zbcx)（旧 `/ac/zh/CN/content/servicequery` 已 404） | [国际保修查询](https://service.acer.com/warranty/en/US) |
 | 微星 | 官方账号页面查询 | [大陆保修服务](https://account.msi.com/zh-Hans/services/warranty-book) | [国际保修服务](https://account.msi.com/en/services/warranty-book) |
-| 小米 / REDMI | 官方服务入口（驱动页识别型号不等于查到保修） | [小米服务](https://www.mi.com/service) | [国际保修支持](https://www.mi.com/global/support/warranty/) |
-| 机械革命 | 官方小程序查询（仅中国大陆） | [官方说明与二维码](https://www.mechrevo.com/cn/policy) | 暂无独立海外保修入口 |
+| 小米 / REDMI | 官方服务入口（需滑块/图形验证码 `captcha.hd.mi.com`） | [小米真伪与保修查询](https://www.mi.com/service/imei) | [国际防伪/保修查询](https://www.mi.com/global/verify/) |
+| 机械革命 | 官方服务页/小程序查询（SN 校验接口 `/authed/repair_orders/verify_serial_number` 强制登录态 401） | [官方服务支持](https://www.mechrevo.com/cn/service) | 暂无独立海外保修入口 |
 
 ## 戴尔正式接入
 
