@@ -1,0 +1,162 @@
+name: Auto Enrich Catalog
+
+on:
+  schedule:
+    - cron: '15 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Enrichment mode (auto, mem_ssd, board, tim_inv)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - mem_ssd
+          - board
+          - tim_inv
+      batch_size:
+        description: 'Models per run (1-25)'
+        required: false
+        default: '12'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: corgi-auto-enrich
+  cancel-in-progress: false
+
+jobs:
+  enrich:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install poppler-utils for official PDF extraction
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
+
+      - name: Download latest catalog release and state
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/corgi-work
+          REL_JSON=$(curl -sfL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest")
+          TAG=$(echo "$REL_JSON" | jq -r '.tag_name')
+          if [[ ! "$TAG" =~ ^v([0-9]+)$ ]]; then
+            echo "Unexpected latest tag: $TAG" >&2
+            exit 1
+          fi
+          CUR_VER="${BASH_REMATCH[1]}"
+          NEXT_VER=$((CUR_VER + 1))
+          NEXT_TAG="v${NEXT_VER}"
+          echo "cur_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "next_tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "next_ver=${NEXT_VER}" >> "$GITHUB_OUTPUT"
+
+          GZ_URL=$(echo "$REL_JSON" | jq -r '.assets[] | select(.name | endswith(".json.gz")) | .browser_download_url' | head -n 1)
+          if [ -z "$GZ_URL" ]; then
+            echo "No .json.gz asset in release $TAG" >&2
+            exit 1
+          fi
+          curl -sfL "$GZ_URL" -o /tmp/corgi-work/catalog.in.json.gz
+          gzip -dc /tmp/corgi-work/catalog.in.json.gz > /tmp/corgi-work/catalog.in.json
+
+          STATE_URL=$(echo "$REL_JSON" | jq -r '.assets[] | select(.name == "auto-enrich-state.json") | .browser_download_url' | head -n 1)
+          if [ -n "$STATE_URL" ]; then
+            curl -sfL "$STATE_URL" -o /tmp/corgi-work/auto-enrich-state.json || echo '{}' > /tmp/corgi-work/auto-enrich-state.json
+          else
+            echo '{}' > /tmp/corgi-work/auto-enrich-state.json
+          fi
+          echo "Downloaded $TAG -> preparing $NEXT_TAG"
+
+      - name: Run auto-enrich worker
+        id: run_enrich
+        env:
+          NEW_API_BASE_URL: ${{ secrets.NEW_API_BASE_URL }}
+          NEW_API_KEY: ${{ secrets.NEW_API_KEY }}
+          PRIMARY_MODEL: Gemini-4-Hydrogen
+          FALLBACK_MODEL: Gemini-4-Neon
+          MAX_RUNTIME_MS: '720000'
+        run: |
+          set -euo pipefail
+          NEXT_TAG="${{ steps.latest.outputs.next_tag }}"
+          MODE="${{ github.event.inputs.mode || 'auto' }}"
+          BATCH="${{ github.event.inputs.batch_size || '12' }}"
+          node scripts/auto-enrich.mjs \
+            --catalog /tmp/corgi-work/catalog.in.json \
+            --out "/tmp/corgi-work/catalog.${NEXT_TAG}.json" \
+            --gzip-out "/tmp/corgi-work/catalog.${NEXT_TAG}.json.gz" \
+            --sha-out /tmp/corgi-work/SHA256SUMS.txt \
+            --state /tmp/corgi-work/auto-enrich-state.json \
+            --summary /tmp/corgi-work/summary.json \
+            --mode "$MODE" \
+            --batch-size "$BATCH" \
+            --concurrency 2
+          UPDATED=$(jq -r '.updated' /tmp/corgi-work/summary.json)
+          echo "updated=${UPDATED}" >> "$GITHUB_OUTPUT"
+          cat /tmp/corgi-work/summary.json
+
+      - name: Publish new GitHub Release
+        if: steps.run_enrich.outputs.updated != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          NEXT_TAG="${{ steps.latest.outputs.next_tag }}"
+          MODE=$(jq -r '.mode' /tmp/corgi-work/summary.json)
+          UPDATED=$(jq -r '.updated' /tmp/corgi-work/summary.json)
+          ATTEMPTED=$(jq -r '.attempted' /tmp/corgi-work/summary.json)
+          RAW_SHA=$(jq -r '.rawSha' /tmp/corgi-work/summary.json)
+          MEM=$(jq -r '.after.memSlots' /tmp/corgi-work/summary.json)
+          DMEM=$(jq -r '.delta.memSlots' /tmp/corgi-work/summary.json)
+          SSD=$(jq -r '.after.ssdSlots' /tmp/corgi-work/summary.json)
+          DSSD=$(jq -r '.delta.ssdSlots' /tmp/corgi-work/summary.json)
+          GPU=$(jq -r '.after.gpuTim' /tmp/corgi-work/summary.json)
+          DGPU=$(jq -r '.delta.gpuTim' /tmp/corgi-work/summary.json)
+          CPU=$(jq -r '.after.cpuTim' /tmp/corgi-work/summary.json)
+          DCPU=$(jq -r '.delta.cpuTim' /tmp/corgi-work/summary.json)
+          BRD=$(jq -r '.after.boardNumber' /tmp/corgi-work/summary.json)
+          DBRD=$(jq -r '.delta.boardNumber' /tmp/corgi-work/summary.json)
+          INV=$(jq -r '.after.invertedMb' /tmp/corgi-work/summary.json)
+          DINV=$(jq -r '.delta.invertedMb' /tmp/corgi-work/summary.json)
+
+          NOTES=$(cat <<EOF
+          Automated catalog enrichment (mode: ${MODE}, +${UPDATED}/${ATTEMPTED} platforms updated).
+          - memSlots: ${MEM} (+${DMEM})
+          - ssdSlots: ${SSD} (+${DSSD})
+          - gpuTim: ${GPU} (+${DGPU})
+          - cpuTim: ${CPU} (+${DCPU})
+          - boardNumber: ${BRD} (+${DBRD})
+          - invertedMb: ${INV} (+${DINV})
+          - SHA256 (catalog.${NEXT_TAG}.json): ${RAW_SHA}
+          EOF
+          )
+          gh release create "${NEXT_TAG}" \
+            "/tmp/corgi-work/catalog.${NEXT_TAG}.json.gz" \
+            /tmp/corgi-work/SHA256SUMS.txt \
+            /tmp/corgi-work/auto-enrich-state.json \
+            --title "Catalog ${NEXT_TAG} (Auto-Enrich ${MODE})" \
+            --notes "$NOTES"
+
+      - name: Persist cooldown state when no models updated
+        if: steps.run_enrich.outputs.updated == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          CUR_TAG="${{ steps.latest.outputs.cur_tag }}"
+          gh release upload "${CUR_TAG}" /tmp/corgi-work/auto-enrich-state.json --clobber
