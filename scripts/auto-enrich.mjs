@@ -325,6 +325,33 @@ function hasPdftotext() {
 
 const PDFTOTEXT_OK = hasPdftotext();
 
+function extractRelevantText(fullText, maxChars = 12000) {
+  if (fullText.length <= maxChars) return fullText;
+  const headLen = Math.min(4000, Math.floor(maxChars * 0.35));
+  const head = fullText.slice(0, headLen);
+  const rest = fullText.slice(headLen);
+  const kwRe = /\b(memory|so-?dimm|soldered|onboard|storage|m\.2|nvme|pcie|ssd|slot|maintenance|disassembly|teardown|heatsink|thermal|grease|paste|liquid metal|phase[- ]change|schematic|boardview|motherboard|la-[a-z0-9]{4,}|da0[a-z0-9]{4,}|nm-[a-z0-9]{3,}|6050a[0-9]{5,})\b/gi;
+  const windows = [];
+  let m;
+  while ((m = kwRe.exec(rest)) !== null && windows.length < 12) {
+    const start = Math.max(0, m.index - 250);
+    const end = Math.min(rest.length, m.index + 650);
+    if (windows.length > 0 && start <= windows[windows.length - 1][1]) {
+      windows[windows.length - 1][1] = Math.max(windows[windows.length - 1][1], end);
+    } else {
+      windows.push([start, end]);
+    }
+  }
+  if (windows.length === 0) return fullText.slice(0, maxChars);
+  let body = head;
+  for (const [s, e] of windows) {
+    const chunk = ' ... ' + rest.slice(s, e);
+    if (body.length + chunk.length > maxChars) break;
+    body += chunk;
+  }
+  return body.slice(0, maxChars);
+}
+
 async function fetchExcerpt(urlStr, maxChars = 12000) {
   try {
     const res = await fetch(urlStr, {
@@ -341,8 +368,8 @@ async function fetchExcerpt(urlStr, maxChars = 12000) {
       const tmpPdf = `/tmp/corgi_${crypto.randomBytes(6).toString('hex')}.pdf`;
       try {
         fs.writeFileSync(tmpPdf, Buffer.from(ab));
-        const txt = execFileSync('pdftotext', ['-l', '12', tmpPdf, '-'], { timeout: 8000, maxBuffer: 2 * 1024 * 1024 }).toString('utf8');
-        return { ok: true, status: res.status, text: txt.replace(/\s+/g, ' ').trim().slice(0, maxChars) };
+        const txt = execFileSync('pdftotext', ['-l', '15', tmpPdf, '-'], { timeout: 8000, maxBuffer: 2 * 1024 * 1024 }).toString('utf8');
+        return { ok: true, status: res.status, text: extractRelevantText(txt.replace(/\s+/g, ' ').trim(), maxChars) };
       } catch {
         return { ok: true, status: res.status, text: '' };
       } finally {
@@ -353,33 +380,42 @@ async function fetchExcerpt(urlStr, maxChars = 12000) {
       return { ok: true, status: res.status, text: '' };
     }
     const raw = await res.text();
-    return { ok: true, status: res.status, text: stripHtml(raw).slice(0, maxChars) };
+    return { ok: true, status: res.status, text: extractRelevantText(stripHtml(raw), maxChars) };
   } catch {
     return { ok: false, status: 0, text: '' };
   }
 }
 
 function buildSearchQueries(model, mode) {
-  const name = [model.displayName, model.modelCode].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  const clean = s => {
+    let t = String(s || '').replace(/（[^）]*）|\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+    const asciiOnly = t.replace(/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (asciiOnly.length >= 4) t = asciiOnly;
+    return t;
+  };
+  const disp = clean(model.displayName);
+  const code = clean(model.modelCode);
   const brand = (model.brandId || '').toLowerCase();
+  let name = code && !disp.toLowerCase().includes(code.toLowerCase()) ? `${disp} ${code}`.trim() : (disp || code);
+  if (brand && !name.toLowerCase().includes(brand)) name = `${brand} ${name}`.trim();
   if (mode === 'mem_ssd') {
-    if (brand === 'lenovo') return [`"${model.modelCode || model.displayName}" site:psref.lenovo.com`, `${name} site:lenovo.com memory slots M.2 SSD`];
-    if (brand === 'dell') return [`"${model.modelCode || model.displayName}" site:dell.com "Setup and Specifications" memory storage`, `${name} site:dell.com memory slots M.2`];
-    if (brand === 'hp') return [`"${model.modelCode || model.displayName}" site:hp.com specifications memory slots M.2`, `${name} site:hpe.com OR site:hp.com QuickSpecs memory storage`];
-    if (brand === 'asus') return [`"${model.modelCode || model.displayName}" site:asus.com specifications memory M.2`, `${name} site:asus.com "Expansion Slots"`];
-    if (brand === 'acer') return [`"${model.modelCode || model.displayName}" site:acer.com specifications memory SSD`];
+    if (brand === 'lenovo') return [`${name} site:psref.lenovo.com`, `${name} site:lenovo.com memory slots M.2 SSD`];
+    if (brand === 'dell') return [`${name} site:dell.com specifications memory storage`, `${name} site:dell.com memory slots M.2`];
+    if (brand === 'hp') return [`${name} site:hp.com specifications memory M.2`, `${name} site:hp.com QuickSpecs OR Maintenance and Service Guide`];
+    if (brand === 'asus') return [`${name} site:asus.com specifications memory M.2`, `${name} site:asus.com Expansion Slots`];
+    if (brand === 'acer') return [`${name} site:acer.com specifications memory SSD`];
     return [`${name} official specifications memory slots M.2 SSD`];
   }
   if (mode === 'board') {
     return [
-      `"${model.modelCode || model.displayName}" schematic OR boardview OR bios "LA-" OR "DA0" OR "NM-" OR "6050A"`,
-      `${name} motherboard part number schematic bios site:badcaps.net OR site:vinafix.com OR site:repairlap.com OR site:dr-bios.com`,
+      `${name} schematic boardview bios`,
+      `${name} motherboard part number schematic bios`,
     ];
   }
   return [
-    `"${model.modelCode || model.displayName}" site:notebookcheck.net maintenance OR disassembly`,
-    `"${model.modelCode || model.displayName}" site:laptopmedia.com disassembly OR upgrade`,
-    `${name} "thermal grease" OR "liquid metal" OR "phase change" service manual`,
+    `${name} notebookcheck review maintenance`,
+    `${name} laptopmedia disassembly upgrade`,
+    `${name} service manual thermal grease OR liquid metal OR phase change`,
   ];
 }
 
@@ -521,7 +557,7 @@ function buildPrompts(model, mode, evidenceDocs) {
 }
 
 function validateAndApply(model, mode, parsed, allowedUrls) {
-  if (!parsed || parsed.skip === true) return { applied: false, fields: [] };
+  if (!parsed || parsed.skip === true) return { applied: false, fields: [], reason: 'llm_skip' };
   const sources = Array.isArray(parsed.sources) ? parsed.sources : [];
   const validSources = sources.filter(
     s => s && typeof s.url === 'string' && s.url.startsWith('https://') && allowedUrls.has(s.url)
@@ -670,19 +706,37 @@ function selectTargets(models, mode, state, batchSize) {
     if (lastTry && now - Date.parse(lastTry) < COOLDOWN_MS) continue;
     candidates.push(m);
   }
-  if (mode === 'board') {
-    // Schematics/boardviews are most abundant for 2015-2024 laptops; 2025-2026 rarely leak yet
+  const isIfixit = m => String(m.id || '').startsWith('ifixit-');
+  if (mode === 'mem_ssd') {
+    const memRank = m => {
+      const y = Number(m.year) || 0;
+      const prefixBonus = isIfixit(m) ? 0 : 5000;
+      return prefixBonus + y;
+    };
+    candidates.sort((a, b) => memRank(b) - memRank(a));
+  } else if (mode === 'board') {
+    // Schematics/boardviews are most abundant for 2015-2023 laptops; 2025-2026 rarely leak yet
     const boardRank = m => {
       const y = Number(m.year) || 0;
-      if (y >= 2018 && y <= 2024) return 3000 + y;
-      if (y >= 2012 && y <= 2017) return 2000 + y;
-      if (y >= 2025) return 1000 + y;
-      return y;
+      const prefixBonus = isIfixit(m) ? 0 : 1000;
+      if (y >= 2016 && y <= 2023) return 4000 + prefixBonus + y;
+      if (y === 2024 || (y >= 2012 && y <= 2015)) return 2500 + prefixBonus + y;
+      if (y === 0) return 2000 + prefixBonus;
+      return 1000 + y;
     };
     candidates.sort((a, b) => boardRank(b) - boardRank(a));
   } else {
-    // Prefer newer models first (higher hit rate on official docs & teardowns)
-    candidates.sort((a, b) => (Number(b.year) || 0) - (Number(a.year) || 0));
+    // Teardowns (Notebookcheck/LaptopMedia) & service manuals are richest for 2019-2024 mainstream models
+    const timRank = m => {
+      const y = Number(m.year) || 0;
+      const prefixBonus = isIfixit(m) ? 0 : 1000;
+      if (y >= 2019 && y <= 2024) return 4000 + prefixBonus + y;
+      if (y >= 2015 && y <= 2018) return 2500 + prefixBonus + y;
+      if (y === 2025) return 2000 + prefixBonus + y;
+      if (y === 0) return 1500 + prefixBonus;
+      return 500 + y;
+    };
+    candidates.sort((a, b) => timRank(b) - timRank(a));
   }
   return candidates.slice(0, batchSize);
 }
