@@ -161,6 +161,52 @@ function stripHtml(html) {
     .trim();
 }
 
+async function searchKeenableMcp(query) {
+  const res = await fetch('https://api.keenable.ai/mcp', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      'User-Agent': UA,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: Date.now(),
+      method: 'tools/call',
+      params: { name: 'search_web_pages', arguments: { query } },
+    }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw new Error(`Keenable HTTP ${res.status}`);
+  const data = await res.json();
+  if (data.error || data.result?.isError) {
+    throw new Error(`Keenable MCP error: ${data.error?.message || 'tool error'}`);
+  }
+  const text = (data.result?.content || [])
+    .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+    .map(b => b.text)
+    .join('\n');
+  const results = [];
+  const blocks = text.split(/\n(?=Title:)/);
+  for (const block of blocks) {
+    const title = (block.match(/^Title: (.+)$/m)?.[1] || '').trim();
+    const url = (block.match(/^URL: (\S+)$/m)?.[1] || '').trim();
+    const snippet = (block.split(/^Snippets:$/m)[1] || '')
+      .split('\n')
+      .map(l => l.trim())
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(' ')
+      .slice(0, 360);
+    if (!url.startsWith('https://')) continue;
+    const host = getHost(url);
+    if (!host || BLOCKED_SEARCH_HOSTS.has(host)) continue;
+    results.push({ url, title: title.slice(0, 180), snippet });
+    if (results.length >= 10) break;
+  }
+  return results;
+}
+
 async function searchDuckDuckGo(query) {
   const url = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query);
   const res = await fetch(url, {
@@ -210,7 +256,7 @@ async function searchDuckDuckGo(query) {
 }
 
 async function searchBing(query) {
-  const url = 'https://www.bing.com/search?q=' + encodeURIComponent(query) + '&count=10';
+  const url = 'https://www.bing.com/search?cc=us&setlang=en&q=' + encodeURIComponent(query) + '&count=10';
   const res = await fetch(url, {
     headers: { 'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9' },
     signal: AbortSignal.timeout(12000),
@@ -224,7 +270,18 @@ async function searchBing(query) {
     const block = bm[1];
     const aMatch = /<h2[^>]*>\s*<a[^>]+href="(https:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/i.exec(block);
     if (!aMatch) continue;
-    const href = decodeHtmlEntities(aMatch[1]);
+    let href = decodeHtmlEntities(aMatch[1]);
+    if (href.includes('bing.com/ck/a')) {
+      const uMatch = /[?&]u=a1([A-Za-z0-9_-]+)/.exec(href);
+      if (uMatch) {
+        try {
+          href = Buffer.from(uMatch[1], 'base64url').toString('utf8');
+        } catch {
+          continue;
+        }
+      }
+    }
+    if (!href.startsWith('https://')) continue;
     const host = getHost(href);
     if (!host || BLOCKED_SEARCH_HOSTS.has(host)) continue;
     const pMatch = /<p[^>]*>([\s\S]*?)<\/p>/i.exec(block);
@@ -238,6 +295,12 @@ async function searchBing(query) {
 }
 
 async function webSearch(query) {
+  try {
+    const k = await searchKeenableMcp(query);
+    if (k.length > 0) return k;
+  } catch (err) {
+    console.warn(`[search] keenable failed (${err.message}), trying fallback`);
+  }
   try {
     const ddg = await searchDuckDuckGo(query);
     if (ddg.length > 0) return ddg;
