@@ -2,23 +2,25 @@ name: Auto Enrich Catalog
 
 on:
   schedule:
-    - cron: '15 */3 * * *'
+    - cron: '*/30 * * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Enrichment mode (auto, mem_ssd, board, tim_inv)'
+        description: 'Enrichment mode (auto, discover, mem_ssd, meta_bios, board, tim_inv)'
         required: false
         default: 'auto'
         type: choice
         options:
           - auto
+          - discover
           - mem_ssd
+          - meta_bios
           - board
           - tim_inv
       batch_size:
-        description: 'Models per run (1-25)'
+        description: 'Models per run (1-200)'
         required: false
-        default: '12'
+        default: '40'
         type: string
 
 permissions:
@@ -31,7 +33,7 @@ concurrency:
 jobs:
   enrich:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 28
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -90,12 +92,12 @@ jobs:
           NEW_API_KEY: ${{ secrets.NEW_API_KEY }}
           PRIMARY_MODEL: Gemini-4-Hydrogen
           FALLBACK_MODEL: Gemini-4-Neon
-          MAX_RUNTIME_MS: '720000'
+          MAX_RUNTIME_MS: '1380000'
         run: |
           set -euo pipefail
           NEXT_TAG="${{ steps.latest.outputs.next_tag }}"
           MODE="${{ github.event.inputs.mode || 'auto' }}"
-          BATCH="${{ github.event.inputs.batch_size || '12' }}"
+          BATCH="${{ github.event.inputs.batch_size || '40' }}"
           node scripts/auto-enrich.mjs \
             --catalog /tmp/corgi-work/catalog.in.json \
             --out "/tmp/corgi-work/catalog.${NEXT_TAG}.json" \
@@ -105,13 +107,13 @@ jobs:
             --summary /tmp/corgi-work/summary.json \
             --mode "$MODE" \
             --batch-size "$BATCH" \
-            --concurrency 2
-          UPDATED=$(jq -r '.updated' /tmp/corgi-work/summary.json)
-          echo "updated=${UPDATED}" >> "$GITHUB_OUTPUT"
+            --concurrency 4
+          CHANGED=$(jq -r '.changed' /tmp/corgi-work/summary.json)
+          echo "changed=${CHANGED}" >> "$GITHUB_OUTPUT"
           cat /tmp/corgi-work/summary.json
 
       - name: Publish new GitHub Release
-        if: steps.run_enrich.outputs.updated != '0'
+        if: steps.run_enrich.outputs.changed != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -119,8 +121,11 @@ jobs:
           NEXT_TAG="${{ steps.latest.outputs.next_tag }}"
           MODE=$(jq -r '.mode' /tmp/corgi-work/summary.json)
           UPDATED=$(jq -r '.updated' /tmp/corgi-work/summary.json)
+          ADDED=$(jq -r '.added' /tmp/corgi-work/summary.json)
           ATTEMPTED=$(jq -r '.attempted' /tmp/corgi-work/summary.json)
           RAW_SHA=$(jq -r '.rawSha' /tmp/corgi-work/summary.json)
+          PLATS=$(jq -r '.after.total' /tmp/corgi-work/summary.json)
+          DPLATS=$(jq -r '.delta.platforms' /tmp/corgi-work/summary.json)
           MEM=$(jq -r '.after.memSlots' /tmp/corgi-work/summary.json)
           DMEM=$(jq -r '.delta.memSlots' /tmp/corgi-work/summary.json)
           SSD=$(jq -r '.after.ssdSlots' /tmp/corgi-work/summary.json)
@@ -133,15 +138,28 @@ jobs:
           DBRD=$(jq -r '.delta.boardNumber' /tmp/corgi-work/summary.json)
           INV=$(jq -r '.after.invertedMb' /tmp/corgi-work/summary.json)
           DINV=$(jq -r '.delta.invertedMb' /tmp/corgi-work/summary.json)
+          YR=$(jq -r '.after.year' /tmp/corgi-work/summary.json)
+          DYR=$(jq -r '.delta.year' /tmp/corgi-work/summary.json)
+          GT=$(jq -r '.after.gpuType' /tmp/corgi-work/summary.json)
+          DGT=$(jq -r '.delta.gpuType' /tmp/corgi-work/summary.json)
+          IMG=$(jq -r '.after.images' /tmp/corgi-work/summary.json)
+          DIMG=$(jq -r '.delta.images' /tmp/corgi-work/summary.json)
+          BIOS=$(jq -r '.after.specificBios' /tmp/corgi-work/summary.json)
+          DBIOS=$(jq -r '.delta.specificBios' /tmp/corgi-work/summary.json)
 
           NOTES=$(cat <<EOF
-          Automated catalog enrichment (mode: ${MODE}, +${UPDATED}/${ATTEMPTED} platforms updated).
+          Automated catalog enrichment (mode: ${MODE}, +${ADDED} new platforms, +${UPDATED}/${ATTEMPTED} updated).
+          - platforms: ${PLATS} (+${DPLATS})
           - memSlots: ${MEM} (+${DMEM})
           - ssdSlots: ${SSD} (+${DSSD})
           - gpuTim: ${GPU} (+${DGPU})
           - cpuTim: ${CPU} (+${DCPU})
           - boardNumber: ${BRD} (+${DBRD})
           - invertedMb: ${INV} (+${DINV})
+          - year: ${YR} (+${DYR})
+          - gpuType: ${GT} (+${DGT})
+          - images: ${IMG} (+${DIMG})
+          - specificBios: ${BIOS} (+${DBIOS})
           - SHA256 (catalog.${NEXT_TAG}.json): ${RAW_SHA}
           EOF
           )
@@ -152,8 +170,8 @@ jobs:
             --title "Catalog ${NEXT_TAG} (Auto-Enrich ${MODE})" \
             --notes "$NOTES"
 
-      - name: Persist cooldown state when no models updated
-        if: steps.run_enrich.outputs.updated == '0'
+      - name: Persist cooldown state when no models changed
+        if: steps.run_enrich.outputs.changed == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
