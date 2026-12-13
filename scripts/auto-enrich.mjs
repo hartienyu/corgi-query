@@ -192,12 +192,12 @@ async function searchKeenableMcp(query) {
     const title = (block.match(/^Title: (.+)$/m)?.[1] || '').trim();
     const url = (block.match(/^URL: (\S+)$/m)?.[1] || '').trim();
     const snippet = (block.split(/^Snippets:$/m)[1] || '')
+      .replace(/\n---\s*$/, '')
       .split('\n')
       .map(l => l.trim())
       .filter(Boolean)
-      .slice(0, 3)
-      .join(' ')
-      .slice(0, 360);
+      .join('\n')
+      .slice(0, 3500);
     if (!url.startsWith('https://')) continue;
     const host = getHost(url);
     if (!host || BLOCKED_SEARCH_HOSTS.has(host)) continue;
@@ -726,15 +726,18 @@ function selectTargets(models, mode, state, batchSize) {
     };
     candidates.sort((a, b) => boardRank(b) - boardRank(a));
   } else {
-    // Teardowns (Notebookcheck/LaptopMedia) & service manuals are richest for 2019-2024 mainstream models
+    // Teardowns (Notebookcheck/LaptopMedia) & service manuals are richest for 2019-2024 mainstream models;
+    // prioritize models still missing invertedMotherboard (much higher hit rate than dGPU-only gpuTim gaps)
     const timRank = m => {
       const y = Number(m.year) || 0;
       const prefixBonus = isIfixit(m) ? 0 : 1000;
-      if (y >= 2019 && y <= 2024) return 4000 + prefixBonus + y;
-      if (y >= 2015 && y <= 2018) return 2500 + prefixBonus + y;
-      if (y === 2025) return 2000 + prefixBonus + y;
-      if (y === 0) return 1500 + prefixBonus;
-      return 500 + y;
+      const invBonus = typeof m.invertedMotherboard !== 'boolean' ? 3000 : 0;
+      const gpuBonus = !m.gpuTim ? 500 : 0;
+      if (y >= 2019 && y <= 2024) return 4000 + invBonus + gpuBonus + prefixBonus + y;
+      if (y >= 2015 && y <= 2018) return 2500 + invBonus + gpuBonus + prefixBonus + y;
+      if (y === 2025) return 2000 + invBonus + gpuBonus + prefixBonus + y;
+      if (y === 0) return 1500 + invBonus + gpuBonus + prefixBonus;
+      return 500 + invBonus + gpuBonus + y;
     };
     candidates.sort((a, b) => timRank(b) - timRank(a));
   }
@@ -748,7 +751,7 @@ async function processModel(model, mode, cfg) {
     const hits = await webSearch(q);
     rawResults.push(...hits);
   }
-  const ranked = rankCandidates(rawResults, model, mode).slice(0, 6);
+  const ranked = rankCandidates(rawResults, model, mode).slice(0, 8);
   if (ranked.length === 0) return { id: model.id, applied: false, reason: 'no_search_results', fields: [] };
 
   const evidenceDocs = [];
