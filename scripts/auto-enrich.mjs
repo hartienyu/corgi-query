@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 
 const TODAY = new Date().toISOString().slice(0, 10);
 const COOLDOWN_MS = 14 * 24 * 60 * 60 * 1000;
+const SEED_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 
 const VALID_BRANDS = new Set([
   'asus', 'lenovo', 'dell', 'hp', 'apple', 'acer',
@@ -68,26 +69,74 @@ const TIM_TRUSTED_DOMAINS = [
   'ultrabookreview.com',
 ];
 
-const DISCOVERY_SEEDS = [
-  { brandId: 'msi', query: 'site:msi.com laptop specifications "Memory" "Storage" 2024 OR 2025 OR 2026' },
-  { brandId: 'msi', query: 'site:msi.com Stealth OR Raider OR Vector OR Prestige OR Summit OR Katana OR Cyborg specification' },
-  { brandId: 'gigabyte', query: 'site:gigabyte.com AORUS OR AERO OR G5 OR G6 laptop specification memory M.2' },
-  { brandId: 'razer', query: 'site:razer.com Razer Blade 14 OR 15 OR 16 OR 18 technical specifications 2024 OR 2025 OR 2026' },
-  { brandId: 'xiaomi', query: 'site:mi.com OR site:xiaomi.com RedmiBook OR Xiaomi Book Pro specifications' },
-  { brandId: 'mechrevo', query: 'site:mechrevo.com 蛟龙 OR 旷世 OR 无界 OR 耀世 OR 极光 参数 规格' },
-  { brandId: 'asus', query: 'site:asus.com Zenbook OR Vivobook OR ProArt OR ExpertBook techspec 2025 OR 2026' },
-  { brandId: 'asus', query: 'site:rog.asus.com ROG Strix OR Zephyrus OR Flow spec 2025 OR 2026' },
-  { brandId: 'acer', query: 'site:acer.com Swift OR Predator OR Nitro OR TravelMate specifications 2025 OR 2026' },
-  { brandId: 'dell', query: 'site:dell.com "Setup and Specifications" XPS OR Pro OR Latitude OR Precision OR Alienware 2025 OR 2026' },
-  { brandId: 'hp', query: 'site:hp.com OmniBook OR EliteBook OR ZBook OR Victus OR OMEN specifications 2025 OR 2026' },
-  { brandId: 'lenovo', query: 'site:psref.lenovo.com ThinkPad OR Legion OR Yoga OR ThinkBook OR LOQ 2025 OR 2026' },
-  { brandId: 'apple', query: 'site:apple.com MacBook Pro OR MacBook Air technical specifications M4 OR M5' },
-  { brandId: 'other', query: 'site:frame.work Framework Laptop 13 OR 16 technical specifications' },
-  { brandId: 'other', query: 'site:microsoft.com Surface Laptop OR Surface Pro technical specifications 2024 OR 2025 OR 2026' },
-  { brandId: 'other', query: 'site:lg.com LG gram 14 OR 15 OR 16 OR 17 specifications 2024 OR 2025 OR 2026' },
-  { brandId: 'other', query: 'site:samsung.com Galaxy Book4 OR Galaxy Book5 specifications' },
-  { brandId: 'other', query: 'site:huawei.com OR site:honor.com MateBook OR MagicBook specifications 2024 OR 2025 OR 2026' },
-];
+function buildDiscoverySeeds() {
+  const seeds = [];
+  const add = (brandId, query) => {
+    const key = `${brandId}:${crypto.createHash('sha1').update(query).digest('hex').slice(0, 10)}`;
+    seeds.push({ key, brandId, query });
+  };
+
+  const matrix = [
+    { brandId: 'lenovo', site: 'site:psref.lenovo.com', series: ['ThinkPad T14', 'ThinkPad T14s', 'ThinkPad T16', 'ThinkPad X1 Carbon', 'ThinkPad X1 2-in-1', 'ThinkPad X13', 'ThinkPad P1', 'ThinkPad P14s', 'ThinkPad P16', 'ThinkPad P16s', 'ThinkPad L14', 'ThinkPad E14', 'ThinkPad E16', 'Legion Pro 5', 'Legion Pro 7', 'Legion 5', 'Legion 7', 'Legion 9', 'Legion Slim', 'LOQ 15', 'Yoga Pro 7', 'Yoga Pro 9', 'Yoga Slim 7', 'Yoga 7 2-in-1', 'ThinkBook 14', 'ThinkBook 16', 'IdeaPad Pro 5', 'IdeaPad Slim 5'], eras: ['2025', '2026', 'Gen 6 OR Gen 7 OR Gen 10'] },
+    { brandId: 'asus', site: 'site:asus.com', series: ['Zenbook 14', 'Zenbook S 14', 'Zenbook S 16', 'Zenbook Duo', 'Vivobook S 14', 'Vivobook S 15', 'Vivobook S 16', 'Vivobook Pro 15', 'ProArt P16', 'ProArt PX13', 'ProArt PZ13', 'ExpertBook P1', 'ExpertBook P5', 'ExpertBook B5', 'TUF Gaming A14', 'TUF Gaming A15', 'TUF Gaming A16', 'TUF Gaming F16'], eras: ['techspec 2025', 'techspec 2026'] },
+    { brandId: 'asus', site: 'site:rog.asus.com', series: ['ROG Strix SCAR 16', 'ROG Strix SCAR 18', 'ROG Strix G16', 'ROG Strix G18', 'ROG Zephyrus G14', 'ROG Zephyrus G16', 'ROG Flow Z13', 'ROG Flow X13'], eras: ['spec 2024', 'spec 2025', 'spec 2026'] },
+    { brandId: 'dell', site: 'site:dell.com', series: ['Dell Pro 13', 'Dell Pro 14', 'Dell Pro 16', 'Dell Pro Max 14', 'Dell Pro Max 16', 'Dell 14 Plus', 'Dell 16 Plus', 'XPS 13', 'XPS 14', 'XPS 16', 'Latitude 5450', 'Latitude 5550', 'Latitude 7350', 'Latitude 7450', 'Precision 5490', 'Precision 5690', 'Alienware 16 Area-51', 'Alienware 18 Area-51', 'Alienware m16 R2', 'Alienware x16 R2'], eras: ['"Setup and Specifications"', 'specifications 2025 OR 2026'] },
+    { brandId: 'hp', site: 'site:hp.com', series: ['OmniBook Ultra', 'OmniBook X', 'OmniBook 7', 'EliteBook Ultra', 'EliteBook X', 'EliteBook 840 G11', 'EliteBook 860 G11', 'EliteBook 640 G11', 'ProBook 440 G11', 'ProBook 460 G11', 'ZBook Fury G11', 'ZBook Studio G11', 'ZBook Power G11', 'ZBook Firefly G11', 'OMEN MAX 16', 'OMEN Transcend 14', 'OMEN 16', 'Victus 15', 'Victus 16'], eras: ['specifications 2025', 'specifications 2026', 'QuickSpecs'] },
+    { brandId: 'acer', site: 'site:acer.com', series: ['Swift 14 AI', 'Swift 16 AI', 'Swift Go 14', 'Swift Go 16', 'Swift X 14', 'Aspire 14 AI', 'Aspire 16 AI', 'Predator Helios 16', 'Predator Helios 18', 'Predator Helios Neo 16', 'Predator Triton Neo 16', 'Nitro V 15', 'Nitro V 16', 'Nitro 16', 'TravelMate P4', 'TravelMate P6'], eras: ['specifications 2025', 'specifications 2026'] },
+    { brandId: 'msi', site: 'site:msi.com', series: ['Stealth 14', 'Stealth 16', 'Stealth 18', 'Raider 16', 'Raider 18', 'Vector 16', 'Vector 17', 'Titan 18 HX', 'Prestige 13 AI', 'Prestige 14 AI', 'Prestige 16 AI', 'Summit 13 AI', 'Modern 14', 'Modern 15', 'Katana 15', 'Katana 17', 'Cyborg 15', 'Crosshair 16', 'Pulse 16', 'Venture 14 OR Venture 16'], eras: ['specification 2025', 'specification 2026', '"Memory" "Storage"'] },
+    { brandId: 'gigabyte', site: 'site:gigabyte.com', series: ['AORUS MASTER 16', 'AORUS MASTER 18', 'AORUS ELITE 16', 'AORUS 15', 'AORUS 16X', 'AORUS 17X', 'AERO X16', 'AERO 14', 'AERO 16', 'GAMING A16', 'G6X', 'G6'], eras: ['specification', 'memory M.2 2025 OR 2026'] },
+    { brandId: 'razer', site: 'site:razer.com', series: ['Razer Blade 14', 'Razer Blade 15', 'Razer Blade 16', 'Razer Blade 18'], eras: ['technical specifications 2024', 'technical specifications 2025', 'technical specifications 2026'] },
+    { brandId: 'apple', site: 'site:apple.com', series: ['MacBook Air 13-inch', 'MacBook Air 15-inch', 'MacBook Pro 14-inch', 'MacBook Pro 16-inch'], eras: ['technical specifications M3', 'technical specifications M4', 'technical specifications M5'] },
+    { brandId: 'xiaomi', site: 'site:mi.com OR site:xiaomi.com', series: ['REDMI Book Pro 14', 'REDMI Book Pro 16', 'REDMI Book 14', 'REDMI Book 16', 'Xiaomi Book Pro', 'REDMI G Pro'], eras: ['2024 OR 2025', '2026 参数 规格'] },
+    { brandId: 'mechrevo', site: 'site:mechrevo.com', series: ['蛟龙16 Pro', '旷世16', '耀世16', '无界14', '无界15', '极光X', '翼龙15 Pro', '星耀14'], eras: ['参数 规格', '2025 OR 2026'] },
+  ];
+
+  // Interleave across brands so every run covers diverse OEMs
+  const perBrand = matrix.map(g => {
+    const list = [];
+    for (const era of g.eras) {
+      for (const s of g.series) {
+        list.push({ brandId: g.brandId, query: `${g.site} ${s} ${era}` });
+      }
+    }
+    return list;
+  });
+
+  const otherSeeds = [
+    { brandId: 'other', query: 'site:frame.work Framework Laptop 12 OR 13 technical specifications' },
+    { brandId: 'other', query: 'site:frame.work Framework Laptop 16 technical specifications' },
+    { brandId: 'other', query: 'site:microsoft.com Surface Laptop 7th Edition OR Surface Laptop 13 specifications' },
+    { brandId: 'other', query: 'site:microsoft.com Surface Pro 11th Edition OR Surface Pro 12 specifications' },
+    { brandId: 'other', query: 'site:lg.com LG gram Pro 16 OR 17 specifications 2025 OR 2026' },
+    { brandId: 'other', query: 'site:lg.com LG gram 14 OR 15 OR 16 specifications 2025 OR 2026' },
+    { brandId: 'other', query: 'site:samsung.com Galaxy Book4 Pro OR Ultra specifications' },
+    { brandId: 'other', query: 'site:samsung.com Galaxy Book5 Pro OR 360 specifications' },
+    { brandId: 'other', query: 'site:huawei.com MateBook X Pro OR MateBook 14 OR MateBook GT 14 specifications' },
+    { brandId: 'other', query: 'site:honor.com MagicBook Art 14 OR MagicBook Pro 16 specifications' },
+    { brandId: 'other', query: 'site:dynabook.com Portégé OR Tecra specifications 2024 OR 2025' },
+    { brandId: 'other', query: 'site:fujitsu.com LIFEBOOK U9 OR U7 specifications 2024 OR 2025' },
+    { brandId: 'other', query: 'site:vaio.com VAIO SX14 OR SX12 OR F14 specifications' },
+    { brandId: 'other', query: 'site:system76.com Oryx Pro OR Lemur Pro OR Pangolin OR Darter Pro tech specs' },
+    { brandId: 'other', query: 'site:tuxedocomputers.com InfinityBook Pro OR Stellaris OR Pulse specifications' },
+    { brandId: 'other', query: 'site:xmg.gg XMG NEO 16 OR XMG PRO OR XMG EVO specifications' },
+    { brandId: 'other', query: 'site:gpd.hk GPD Win Max 2 OR GPD Pocket 4 OR GPD Duo specifications' },
+    { brandId: 'other', query: 'site:colorful.cn 隐星 P15 OR P16 OR EVOL 参数 规格' },
+    { brandId: 'other', query: 'site:machenike.com 曙光 16 OR 创物者 参数 规格' },
+    { brandId: 'other', query: 'site:thunderobot.com ZERO OR 猎刃 16 OR aibook 参数 规格' },
+    { brandId: 'other', query: 'site:hasee.com 战神 Z8 OR T8 OR 优雅 参数 规格' },
+  ];
+  perBrand.push(otherSeeds);
+
+  const maxLen = Math.max(...perBrand.map(a => a.length));
+  for (let i = 0; i < maxLen; i++) {
+    for (const bucket of perBrand) {
+      if (i < bucket.length) add(bucket[i].brandId, bucket[i].query);
+    }
+  }
+  return seeds;
+}
+
+const DISCOVERY_SEEDS = buildDiscoverySeeds();
 
 const BLOCKED_SEARCH_HOSTS = new Set([
   'duckduckgo.com',
@@ -117,9 +166,12 @@ function parseArgs(argv) {
     shaOut: '',
     state: 'auto-enrich-state.json',
     summary: 'auto-enrich-summary.json',
+    patchOut: '',
+    applyPatch: '',
+    lane: 'all',
     mode: 'auto',
-    batchSize: 40,
-    concurrency: 4,
+    batchSize: 100,
+    concurrency: 6,
     dryRun: false,
   };
   for (let i = 2; i < argv.length; i++) {
@@ -130,13 +182,16 @@ function parseArgs(argv) {
     else if (a === '--sha-out') opts.shaOut = argv[++i];
     else if (a === '--state') opts.state = argv[++i];
     else if (a === '--summary') opts.summary = argv[++i];
+    else if (a === '--patch-out') opts.patchOut = argv[++i];
+    else if (a === '--apply-patch') opts.applyPatch = argv[++i];
+    else if (a === '--lane') opts.lane = argv[++i];
     else if (a === '--mode') opts.mode = argv[++i];
-    else if (a === '--batch-size') opts.batchSize = Math.max(1, Math.min(200, Number(argv[++i]) || 40));
-    else if (a === '--concurrency') opts.concurrency = Math.max(1, Math.min(6, Number(argv[++i]) || 4));
+    else if (a === '--batch-size') opts.batchSize = Math.max(1, Math.min(200, Number(argv[++i]) || 100));
+    else if (a === '--concurrency') opts.concurrency = Math.max(1, Math.min(8, Number(argv[++i]) || 6));
     else if (a === '--dry-run') opts.dryRun = true;
     else throw new Error(`Unknown argument: ${a}`);
   }
-  if (!opts.out) opts.out = opts.catalog;
+  if (!opts.out && !opts.patchOut) opts.out = opts.catalog;
   return opts;
 }
 
@@ -943,7 +998,32 @@ function normKey(str) {
   return String(str || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
 
-async function runDiscovery(models, state, cfg, maxSeeds, startedAt, maxRuntimeMs) {
+function selectDiscoverySeeds(state, maxSeeds) {
+  const now = Date.now();
+  const tried = state.discoverySeedTried && typeof state.discoverySeedTried === 'object' ? state.discoverySeedTried : {};
+  let cursor = Number.isInteger(state.discoverySeedCursor) ? state.discoverySeedCursor : 0;
+  const total = DISCOVERY_SEEDS.length;
+  const picked = [];
+  let scanned = 0;
+  while (picked.length < maxSeeds && scanned < total) {
+    const seed = DISCOVERY_SEEDS[cursor % total];
+    cursor = (cursor + 1) % total;
+    scanned++;
+    const last = tried[seed.key];
+    if (last && now - Date.parse(last) < SEED_COOLDOWN_MS) continue;
+    picked.push(seed);
+  }
+  if (picked.length === 0) {
+    // All seeds in cooldown: take oldest batch from cursor
+    for (let i = 0; i < Math.min(maxSeeds, total); i++) {
+      picked.push(DISCOVERY_SEEDS[cursor % total]);
+      cursor = (cursor + 1) % total;
+    }
+  }
+  return { picked, nextCursor: cursor };
+}
+
+async function runDiscovery(models, state, cfg, maxSeeds, concurrency, startedAt, maxRuntimeMs) {
   const existingIds = new Set(models.map(m => m.id));
   const existingKeys = new Set();
   for (const m of models) {
@@ -952,146 +1032,177 @@ async function runDiscovery(models, state, cfg, maxSeeds, startedAt, maxRuntimeM
     if (m.displayName) existingKeys.add(`${m.brandId}|dn|${normKey(m.displayName)}`);
   }
 
-  let seedCursor = Number.isInteger(state.discoverySeedCursor) ? state.discoverySeedCursor : 0;
-  const added = [];
+  const { picked, nextCursor } = selectDiscoverySeeds(state, maxSeeds);
+  state.discoverySeedCursor = nextCursor;
+  if (!state.discoverySeedTried || typeof state.discoverySeedTried !== 'object') state.discoverySeedTried = {};
+  const discoverySeedTriedDelta = {};
+  const addedModels = [];
+  let attemptedSeeds = 0;
+  let idx = 0;
 
-  for (let s = 0; s < maxSeeds; s++) {
-    if (Date.now() - startedAt > maxRuntimeMs) break;
-    const seed = DISCOVERY_SEEDS[seedCursor % DISCOVERY_SEEDS.length];
-    seedCursor = (seedCursor + 1) % DISCOVERY_SEEDS.length;
-    state.discoverySeedCursor = seedCursor;
-
-    const hits = await webSearch(seed.query);
-    const brandDomains = OEM_DOMAINS[seed.brandId] || ALL_OEM_DOMAINS;
-    const officialHits = hits.filter(h => hostMatches(h.url, brandDomains)).slice(0, 8);
-    if (officialHits.length === 0) continue;
-
-    const evidenceDocs = [];
-    for (let i = 0; i < officialHits.length; i++) {
-      let excerpt = '';
-      if (i < 4) {
-        const fetched = await fetchExcerpt(officialHits[i].url, 8000);
-        if (fetched.ok) excerpt = fetched.text;
+  async function seedWorker() {
+    while (idx < picked.length) {
+      if (Date.now() - startedAt > maxRuntimeMs) {
+        console.warn('[discover] reached MAX_RUNTIME_MS, stopping early');
+        break;
       }
-      evidenceDocs.push({ ...officialHits[i], excerpt });
-    }
-    const allowedUrls = new Set(evidenceDocs.map(d => d.url));
-    const evidenceText = evidenceDocs
-      .map((d, i) => `[E${i + 1}] URL: ${d.url}\nTitle: ${d.title}\nSnippet: ${d.snippet}\nExcerpt: ${d.excerpt || '(none)'}`)
-      .join('\n\n');
+      const seed = picked[idx++];
+      attemptedSeeds++;
+      const nowIso = new Date().toISOString();
+      state.discoverySeedTried[seed.key] = nowIso;
+      discoverySeedTriedDelta[seed.key] = nowIso;
 
-    const systemPrompt = [
-      'You are a strict hardware catalog curator.',
-      'Extract distinct laptop/hardware PLATFORM models (NOT individual retail SKUs) explicitly documented on official OEM pages in the evidence.',
-      'Output ONLY one valid JSON object: {"models": [...]} with up to 6 verified platforms. Never guess specs. Copy URLs verbatim from [E*].',
-    ].join(' ');
+      let hits = [];
+      try {
+        hits = await webSearch(seed.query);
+      } catch (err) {
+        console.warn(`[discover] seed ${seed.brandId} search error: ${err.message}`);
+        continue;
+      }
+      const brandDomains = OEM_DOMAINS[seed.brandId] || ALL_OEM_DOMAINS;
+      const officialHits = hits.filter(h => hostMatches(h.url, brandDomains)).slice(0, 8);
+      if (officialHits.length === 0) continue;
 
-    const userPrompt = [
-      `Target brandId: ${seed.brandId}`,
-      'For each distinct hardware platform confirmed in [E*], output:',
-      '{', 
-      '  "displayName": string (full official model name, e.g. "MSI Raider GE78 HX 14V"),',
-      '  "modelCode": string (official series/chassis code, e.g. "GE78 HX 14V" or "A16-71M"),',
-      '  "year": integer (2015-2027, only if confirmed) or null,',
-      '  "configurationScope": string (concise scope of this platform),',
-      '  "memorySlotsTotal": integer or null (only if explicitly confirmed),',
-      '  "memoryType": string or null,',
-      '  "ssdSlotsTotal": integer or null (only if explicitly confirmed),',
-      '  "ssdType": string or null,',
-      '  "gpuType": "integrated"|"discrete" or null,',
-      '  "sourceUrl": string (exact official https URL from [E*]),',
-      '  "sourceTitle": string',
-      '}',
-      '',
-      'Evidence:',
-      evidenceText,
-    ].join('\n');
+      const evidenceDocs = [];
+      for (let i = 0; i < officialHits.length; i++) {
+        let excerpt = '';
+        if (i < 4) {
+          const fetched = await fetchExcerpt(officialHits[i].url, 8000);
+          if (fetched.ok) excerpt = fetched.text;
+        }
+        evidenceDocs.push({ ...officialHits[i], excerpt });
+      }
+      const allowedUrls = new Set(evidenceDocs.map(d => d.url));
+      const evidenceText = evidenceDocs
+        .map((d, i) => `[E${i + 1}] URL: ${d.url}\nTitle: ${d.title}\nSnippet: ${d.snippet}\nExcerpt: ${d.excerpt || '(none)'}`)
+        .join('\n\n');
 
-    let parsed;
-    try {
-      parsed = await callLlm(cfg.baseUrl, cfg.apiKey, cfg.primaryModel, cfg.fallbackModel, systemPrompt, userPrompt);
-    } catch (err) {
-      console.warn(`[discover] seed ${seed.brandId} LLM error: ${err.message}`);
-      continue;
-    }
-    const list = Array.isArray(parsed?.models) ? parsed.models : [];
-    for (const item of list) {
-      if (!item || typeof item.displayName !== 'string' || typeof item.modelCode !== 'string') continue;
-      if (typeof item.sourceUrl !== 'string' || !allowedUrls.has(item.sourceUrl) || !hostMatches(item.sourceUrl, brandDomains)) continue;
-      const displayName = item.displayName.trim().slice(0, 180);
-      const modelCode = item.modelCode.trim().slice(0, 100);
-      if (displayName.length < 4 || modelCode.length < 2) continue;
-      const mcKey = `${seed.brandId}|mc|${normKey(modelCode)}`;
-      const dnKey = `${seed.brandId}|dn|${normKey(displayName)}`;
-      if (existingKeys.has(mcKey) || existingKeys.has(dnKey)) continue;
-      const baseId = `auto-${seed.brandId}-${slugify(modelCode || displayName)}`;
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{3,119}$/.test(baseId) || existingIds.has(baseId)) continue;
+      const systemPrompt = [
+        'You are a strict hardware catalog curator.',
+        'Extract distinct laptop/hardware PLATFORM models (NOT individual retail SKUs) explicitly documented on official OEM pages in the evidence.',
+        'Output ONLY one valid JSON object: {"models": [...]} with up to 6 verified platforms. Never guess specs. Copy URLs verbatim from [E*].',
+      ].join(' ');
 
-      const newModel = {
-        id: baseId,
-        brandId: seed.brandId,
-        displayName,
-        modelCode,
-        year: Number.isInteger(item.year) && item.year >= 2000 && item.year <= 2027 ? item.year : null,
-        manufacturerSku: null,
-        configurationScope: String(item.configurationScope || `${displayName} 官方平台规格`).slice(0, 500),
-        machineTypes: [],
-        cpuTim: null,
-        gpuTim: item.gpuType === 'integrated' ? '无' : null,
-        gpuType: item.gpuType === 'integrated' || item.gpuType === 'discrete' ? item.gpuType : null,
-        invertedMotherboard: null,
-        batteryConnector: null,
-        memorySlotsTotal: Number.isInteger(item.memorySlotsTotal) && item.memorySlotsTotal >= 0 && item.memorySlotsTotal <= 8 ? item.memorySlotsTotal : null,
-        memoryType: typeof item.memoryType === 'string' && item.memoryType.trim() ? item.memoryType.trim().slice(0, 120) : null,
-        ssdSlotsTotal: Number.isInteger(item.ssdSlotsTotal) && item.ssdSlotsTotal >= 0 && item.ssdSlotsTotal <= 6 ? item.ssdSlotsTotal : null,
-        ssdType: typeof item.ssdType === 'string' && item.ssdType.trim() ? item.ssdType.trim().slice(0, 160) : null,
-        boardNumber: null,
-        boardRevision: null,
-        boardDocuments: [],
-        biosKeys: null,
-        diagnosticCodes: [],
-        warrantyUrl: item.sourceUrl,
-        images: [],
-        resources: [
-          {
-            title: String(item.sourceTitle || `${displayName} 官方规格`).slice(0, 160),
-            url: item.sourceUrl,
-            kind: 'specification',
-            reviewedAt: TODAY,
-            scope: `${displayName} 官方页面`,
-          },
-        ],
-        sources: [
-          {
-            url: item.sourceUrl,
-            title: String(item.sourceTitle || `${displayName} 官方规格`).slice(0, 180),
-            scope: `${displayName} (${modelCode})`,
-            accessedAt: TODAY,
-            evidenceLevel: 'official_specification',
-          },
-        ],
-        verificationStatus: 'reference',
-      };
+      const userPrompt = [
+        `Target brandId: ${seed.brandId}`,
+        'For each distinct hardware platform confirmed in [E*], output:',
+        '{',
+        '  "displayName": string (full official model name, e.g. "MSI Raider GE78 HX 14V"),',
+        '  "modelCode": string (official series/chassis code, e.g. "GE78 HX 14V" or "A16-71M"),',
+        '  "year": integer (2015-2027, only if confirmed) or null,',
+        '  "configurationScope": string (concise scope of this platform),',
+        '  "memorySlotsTotal": integer or null (only if explicitly confirmed),',
+        '  "memoryType": string or null,',
+        '  "ssdSlotsTotal": integer or null (only if explicitly confirmed),',
+        '  "ssdType": string or null,',
+        '  "gpuType": "integrated"|"discrete" or null,',
+        '  "sourceUrl": string (exact official https URL from [E*]),',
+        '  "sourceTitle": string',
+        '}',
+        '',
+        'Evidence:',
+        evidenceText,
+      ].join('\n');
 
-      models.push(newModel);
-      existingIds.add(baseId);
-      existingKeys.add(mcKey);
-      existingKeys.add(dnKey);
-      added.push(baseId);
-      console.log(`[discover] ADDED ${baseId} (${displayName} | ${modelCode})`);
+      let parsed;
+      try {
+        parsed = await callLlm(cfg.baseUrl, cfg.apiKey, cfg.primaryModel, cfg.fallbackModel, systemPrompt, userPrompt);
+      } catch (err) {
+        console.warn(`[discover] seed ${seed.brandId} LLM error: ${err.message}`);
+        continue;
+      }
+      const list = Array.isArray(parsed?.models) ? parsed.models : [];
+      for (const item of list) {
+        if (!item || typeof item.displayName !== 'string' || typeof item.modelCode !== 'string') continue;
+        if (typeof item.sourceUrl !== 'string' || !allowedUrls.has(item.sourceUrl) || !hostMatches(item.sourceUrl, brandDomains)) continue;
+        const displayName = item.displayName.trim().slice(0, 180);
+        const modelCode = item.modelCode.trim().slice(0, 100);
+        if (displayName.length < 4 || modelCode.length < 2) continue;
+        const mcKey = `${seed.brandId}|mc|${normKey(modelCode)}`;
+        const dnKey = `${seed.brandId}|dn|${normKey(displayName)}`;
+        if (existingKeys.has(mcKey) || existingKeys.has(dnKey)) continue;
+        const baseId = `auto-${seed.brandId}-${slugify(modelCode || displayName)}`;
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{3,119}$/.test(baseId) || existingIds.has(baseId)) continue;
+
+        const newModel = {
+          id: baseId,
+          brandId: seed.brandId,
+          displayName,
+          modelCode,
+          year: Number.isInteger(item.year) && item.year >= 2000 && item.year <= 2027 ? item.year : null,
+          manufacturerSku: null,
+          configurationScope: String(item.configurationScope || `${displayName} 官方平台规格`).slice(0, 500),
+          machineTypes: [],
+          cpuTim: null,
+          gpuTim: item.gpuType === 'integrated' ? '无' : null,
+          gpuType: item.gpuType === 'integrated' || item.gpuType === 'discrete' ? item.gpuType : null,
+          invertedMotherboard: null,
+          batteryConnector: null,
+          memorySlotsTotal: Number.isInteger(item.memorySlotsTotal) && item.memorySlotsTotal >= 0 && item.memorySlotsTotal <= 8 ? item.memorySlotsTotal : null,
+          memoryType: typeof item.memoryType === 'string' && item.memoryType.trim() ? item.memoryType.trim().slice(0, 120) : null,
+          ssdSlotsTotal: Number.isInteger(item.ssdSlotsTotal) && item.ssdSlotsTotal >= 0 && item.ssdSlotsTotal <= 6 ? item.ssdSlotsTotal : null,
+          ssdType: typeof item.ssdType === 'string' && item.ssdType.trim() ? item.ssdType.trim().slice(0, 160) : null,
+          boardNumber: null,
+          boardRevision: null,
+          boardDocuments: [],
+          biosKeys: null,
+          diagnosticCodes: [],
+          warrantyUrl: item.sourceUrl,
+          images: [],
+          resources: [
+            {
+              title: String(item.sourceTitle || `${displayName} 官方规格`).slice(0, 160),
+              url: item.sourceUrl,
+              kind: 'specification',
+              reviewedAt: TODAY,
+              scope: `${displayName} 官方页面`,
+            },
+          ],
+          sources: [
+            {
+              url: item.sourceUrl,
+              title: String(item.sourceTitle || `${displayName} 官方规格`).slice(0, 180),
+              scope: `${displayName} (${modelCode})`,
+              accessedAt: TODAY,
+              evidenceLevel: 'official_specification',
+            },
+          ],
+          verificationStatus: 'reference',
+        };
+
+        models.push(newModel);
+        existingIds.add(baseId);
+        existingKeys.add(mcKey);
+        existingKeys.add(dnKey);
+        addedModels.push(newModel);
+        console.log(`[discover] ADDED ${baseId} (${displayName} | ${modelCode})`);
+      }
     }
   }
-  return added;
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, picked.length || 1) }, () => seedWorker()));
+  return { addedModels, attemptedSeeds, discoverySeedCursor: nextCursor, discoverySeedTriedDelta };
 }
 
-function pickMode(requested, state, stats) {
-  if (requested !== 'auto') return requested;
-  const modes = ['discover', 'mem_ssd', 'meta_bios', 'board', 'tim_inv'];
-  const nextIdx = ((state.lastModeIndex ?? -1) + 1) % modes.length;
-  state.lastModeIndex = nextIdx;
-  const chosen = modes[nextIdx];
-  if (chosen === 'mem_ssd' && stats.memSlots >= stats.total && stats.ssdSlots >= stats.total) return 'meta_bios';
-  return chosen;
+const LANE_MODES = {
+  lane_a: ['discover', 'mem_ssd'],
+  lane_b: ['meta_bios', 'board', 'tim_inv'],
+  all: ['discover', 'mem_ssd', 'meta_bios', 'board', 'tim_inv'],
+};
+
+function pickMode(requested, lane, state, stats) {
+  if (requested !== 'auto') return { mode: requested, laneModeIndex: null };
+  const modes = LANE_MODES[lane] || LANE_MODES.all;
+  if (!state.laneModeIndex || typeof state.laneModeIndex !== 'object') state.laneModeIndex = {};
+  const prevIdx = Number.isInteger(state.laneModeIndex[lane]) ? state.laneModeIndex[lane] : (lane === 'all' ? (state.lastModeIndex ?? -1) : -1);
+  const nextIdx = (prevIdx + 1) % modes.length;
+  state.laneModeIndex[lane] = nextIdx;
+  if (lane === 'all') state.lastModeIndex = nextIdx;
+  let chosen = modes[nextIdx];
+  if (chosen === 'mem_ssd' && stats.memSlots >= stats.total && stats.ssdSlots >= stats.total) {
+    chosen = lane === 'lane_a' ? 'discover' : 'meta_bios';
+  }
+  return { mode: chosen, laneModeIndex: nextIdx };
 }
 
 function selectTargets(models, mode, state, batchSize) {
@@ -1224,113 +1335,129 @@ async function processModel(model, mode, cfg) {
   };
 }
 
-async function main() {
-  const opts = parseArgs(process.argv);
-  const baseUrl = process.env.NEW_API_BASE_URL || '';
-  const apiKey = process.env.NEW_API_KEY || '';
-  const primaryModel = process.env.PRIMARY_MODEL || 'Gemini-4-Hydrogen';
-  const fallbackModel = process.env.FALLBACK_MODEL || 'Gemini-4-Neon';
-  const maxRuntimeMs = Number(process.env.MAX_RUNTIME_MS) || 1440000;
-  const startedAt = Date.now();
+const SCALAR_PATCH_FIELDS = [
+  'memorySlotsTotal', 'memoryType', 'ssdSlotsTotal', 'ssdType',
+  'year', 'gpuType', 'gpuTim', 'cpuTim', 'invertedMotherboard',
+  'boardNumber', 'boardRevision', 'warrantyUrl', 'biosKeys',
+];
 
-  if (!opts.dryRun && (!baseUrl || !apiKey)) {
-    throw new Error('Missing NEW_API_BASE_URL or NEW_API_KEY environment variables');
+function snapshotModel(m) {
+  return {
+    scalars: Object.fromEntries(SCALAR_PATCH_FIELDS.map(k => [k, m[k] === undefined ? null : JSON.stringify(m[k])])),
+    sourcesLen: Array.isArray(m.sources) ? m.sources.length : 0,
+    resourcesLen: Array.isArray(m.resources) ? m.resources.length : 0,
+    boardDocsLen: Array.isArray(m.boardDocuments) ? m.boardDocuments.length : 0,
+    diagLen: Array.isArray(m.diagnosticCodes) ? m.diagnosticCodes.length : 0,
+    imagesLen: Array.isArray(m.images) ? m.images.length : 0,
+  };
+}
+
+function extractModelPatch(snap, m, fields) {
+  const set = {};
+  for (const k of SCALAR_PATCH_FIELDS) {
+    const cur = m[k] === undefined ? null : JSON.stringify(m[k]);
+    if (cur !== snap.scalars[k]) set[k] = m[k];
   }
+  const append = {};
+  if (Array.isArray(m.sources) && m.sources.length > snap.sourcesLen) append.sources = m.sources.slice(snap.sourcesLen);
+  if (Array.isArray(m.resources) && m.resources.length > snap.resourcesLen) append.resources = m.resources.slice(snap.resourcesLen);
+  if (Array.isArray(m.boardDocuments) && m.boardDocuments.length > snap.boardDocsLen) append.boardDocuments = m.boardDocuments.slice(snap.boardDocsLen);
+  if (Array.isArray(m.diagnosticCodes) && m.diagnosticCodes.length > snap.diagLen) append.diagnosticCodes = m.diagnosticCodes.slice(snap.diagLen);
+  if (Array.isArray(m.images) && m.images.length > snap.imagesLen && snap.imagesLen === 0) append.images = m.images;
+  return { id: m.id, fields, set, append };
+}
 
-  const catalogRaw = JSON.parse(fs.readFileSync(opts.catalog, 'utf8'));
-  const models = catalogRaw.models;
-  if (!Array.isArray(models)) throw new Error('Invalid catalog: missing models array');
-
-  let state = { lastModeIndex: -1, discoverySeedCursor: 0, attempted: {} };
-  if (fs.existsSync(opts.state)) {
-    try {
-      state = JSON.parse(fs.readFileSync(opts.state, 'utf8'));
-      if (!state.attempted || typeof state.attempted !== 'object') state.attempted = {};
-    } catch {
-      state = { lastModeIndex: -1, discoverySeedCursor: 0, attempted: {} };
-    }
-  }
-
-  const before = countStats(models);
-  const mode = pickMode(opts.mode, state, before);
-  console.log(`[auto-enrich] mode=${mode} batchSize=${opts.batchSize} concurrency=${opts.concurrency} primary=${primaryModel} fallback=${fallbackModel}`);
-
-  if (opts.dryRun) {
-    if (mode === 'discover') {
-      console.log('[auto-enrich] dry-run discovery seeds:', DISCOVERY_SEEDS.slice(0, 5).map(s => `${s.brandId}: ${s.query}`));
+function applyModelPatchFillOnly(target, entry) {
+  let touched = false;
+  const set = entry.set || {};
+  for (const [k, val] of Object.entries(set)) {
+    if (val === undefined || val === null) continue;
+    if (k === 'biosKeys') {
+      if (!hasSpecificBiosKeys(target) && val && typeof val === 'object') {
+        target.biosKeys = val;
+        touched = true;
+      }
+    } else if (k === 'memorySlotsTotal' || k === 'ssdSlotsTotal' || k === 'year') {
+      if (typeof target[k] !== 'number' && typeof val === 'number') {
+        target[k] = val;
+        touched = true;
+      }
+    } else if (k === 'invertedMotherboard') {
+      if (typeof target[k] !== 'boolean' && typeof val === 'boolean') {
+        target[k] = val;
+        touched = true;
+      }
     } else {
-      const targets = selectTargets(models, mode, state, opts.batchSize);
-      console.log('[auto-enrich] dry-run sample targets:', targets.slice(0, 6).map(t => `${t.id} (${t.displayName})`));
-    }
-    return;
-  }
-
-  let addedIds = [];
-  const results = [];
-
-  if (mode === 'discover') {
-    const seedCount = Math.max(1, Math.min(DISCOVERY_SEEDS.length, Math.ceil(opts.batchSize / 4)));
-    addedIds = await runDiscovery(models, state, { baseUrl, apiKey, primaryModel, fallbackModel }, seedCount, startedAt, maxRuntimeMs);
-  } else {
-    const targets = selectTargets(models, mode, state, opts.batchSize);
-    console.log(`[auto-enrich] selected targets=${targets.length}`);
-    let idx = 0;
-    async function worker() {
-      while (idx < targets.length) {
-        if (Date.now() - startedAt > maxRuntimeMs) {
-          console.warn('[auto-enrich] reached MAX_RUNTIME_MS, stopping early');
-          break;
-        }
-        const cur = targets[idx++];
-        try {
-          const r = await processModel(cur, mode, { baseUrl, apiKey, primaryModel, fallbackModel });
-          results.push(r);
-          if (!state.attempted[cur.id]) state.attempted[cur.id] = {};
-          state.attempted[cur.id][mode] = new Date().toISOString();
-          console.log(`[auto-enrich] ${cur.id} -> applied=${r.applied} fields=${(r.fields || []).join(',') || '-'} reason=${r.reason || 'ok'}`);
-        } catch (err) {
-          results.push({ id: cur.id, applied: false, fields: [], reason: err.message });
-          console.warn(`[auto-enrich] ${cur.id} -> error: ${err.message}`);
-        }
+      if (!target[k]) {
+        target[k] = val;
+        touched = true;
       }
     }
-    await Promise.all(Array.from({ length: opts.concurrency }, () => worker()));
   }
-
-  const after = countStats(models);
-  const updatedCount = results.filter(r => r.applied).length;
-  const addedCount = addedIds.length;
-  const changedCount = updatedCount + addedCount;
-
-  const delta = {
-    totalModels: after.totalModels - before.totalModels,
-    platforms: after.total - before.total,
-    memSlots: after.memSlots - before.memSlots,
-    ssdSlots: after.ssdSlots - before.ssdSlots,
-    gpuTim: after.gpuTim - before.gpuTim,
-    cpuTim: after.cpuTim - before.cpuTim,
-    boardNumber: after.boardNumber - before.boardNumber,
-    invertedMb: after.invertedMb - before.invertedMb,
-    year: after.year - before.year,
-    gpuType: after.gpuType - before.gpuType,
-    images: after.images - before.images,
-    specificBios: after.specificBios - before.specificBios,
-    warrantyUrl: after.warrantyUrl - before.warrantyUrl,
-  };
-
-  if (changedCount > 0) {
-    if (catalogRaw.counts && typeof catalogRaw.counts === 'object') {
-      catalogRaw.counts.models = models.length;
-      catalogRaw.counts.staticCatalog = models.length;
+  const append = entry.append || {};
+  if (Array.isArray(append.images) && append.images.length > 0 && (!Array.isArray(target.images) || target.images.length === 0)) {
+    target.images = append.images;
+    touched = true;
+  }
+  if (Array.isArray(append.boardDocuments) && append.boardDocuments.length > 0) {
+    const existing = Array.isArray(target.boardDocuments) ? target.boardDocuments : [];
+    const urls = new Set(existing.map(x => x.url));
+    for (const d of append.boardDocuments) {
+      if (d?.url && !urls.has(d.url)) { existing.push(d); urls.add(d.url); touched = true; }
     }
-    catalogRaw.exportedAt = new Date().toISOString();
+    target.boardDocuments = existing;
   }
+  if (Array.isArray(append.resources) && append.resources.length > 0) {
+    const existing = Array.isArray(target.resources) ? target.resources : [];
+    const urls = new Set(existing.map(x => x.url));
+    for (const r of append.resources) {
+      if (r?.url && !urls.has(r.url)) { existing.push(r); urls.add(r.url); touched = true; }
+    }
+    target.resources = existing.slice(0, 20);
+  }
+  if (Array.isArray(append.diagnosticCodes) && append.diagnosticCodes.length > 0) {
+    const existing = Array.isArray(target.diagnosticCodes) ? target.diagnosticCodes : [];
+    const seen = new Set(existing.map(x => String(x.code || '').toLowerCase()));
+    for (const dc of append.diagnosticCodes) {
+      const key = String(dc?.code || '').trim().toLowerCase();
+      if (key && !seen.has(key)) { existing.push(dc); seen.add(key); touched = true; }
+    }
+    target.diagnosticCodes = existing.slice(0, 25);
+  }
+  if (Array.isArray(append.sources) && append.sources.length > 0) {
+    const existing = Array.isArray(target.sources) ? target.sources : [];
+    const urls = new Set(existing.map(x => x.url));
+    for (const s of append.sources) {
+      if (s?.url && !urls.has(s.url)) { existing.push(s); urls.add(s.url); }
+    }
+    target.sources = existing;
+  }
+  return touched;
+}
 
-  fs.writeFileSync(opts.state, JSON.stringify(state, null, 2), 'utf8');
+function loadState(statePath) {
+  let state = { lastModeIndex: -1, laneModeIndex: {}, discoverySeedCursor: 0, discoverySeedTried: {}, attempted: {} };
+  if (fs.existsSync(statePath)) {
+    try {
+      const loaded = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      state = {
+        ...state,
+        ...loaded,
+        laneModeIndex: loaded.laneModeIndex && typeof loaded.laneModeIndex === 'object' ? loaded.laneModeIndex : {},
+        discoverySeedTried: loaded.discoverySeedTried && typeof loaded.discoverySeedTried === 'object' ? loaded.discoverySeedTried : {},
+        attempted: loaded.attempted && typeof loaded.attempted === 'object' ? loaded.attempted : {},
+      };
+    } catch {
+      // keep default state
+    }
+  }
+  return state;
+}
 
+function writeCatalogOutputs(catalogRaw, opts, changedCount) {
   let rawSha = '';
   let gzSha = '';
-  if (changedCount > 0) {
+  if (changedCount > 0 && opts.out) {
     fs.writeFileSync(opts.out, JSON.stringify(catalogRaw), 'utf8');
     const rawBuf = fs.readFileSync(opts.out);
     rawSha = crypto.createHash('sha256').update(rawBuf).digest('hex');
@@ -1347,19 +1474,244 @@ async function main() {
       }
     }
   }
+  return { rawSha, gzSha };
+}
 
+function computeDelta(before, after) {
+  return {
+    totalModels: after.totalModels - before.totalModels,
+    platforms: after.total - before.total,
+    memSlots: after.memSlots - before.memSlots,
+    ssdSlots: after.ssdSlots - before.ssdSlots,
+    gpuTim: after.gpuTim - before.gpuTim,
+    cpuTim: after.cpuTim - before.cpuTim,
+    boardNumber: after.boardNumber - before.boardNumber,
+    invertedMb: after.invertedMb - before.invertedMb,
+    year: after.year - before.year,
+    gpuType: after.gpuType - before.gpuType,
+    images: after.images - before.images,
+    specificBios: after.specificBios - before.specificBios,
+    warrantyUrl: after.warrantyUrl - before.warrantyUrl,
+  };
+}
+
+function runApplyPatch(opts) {
+  const startedAt = Date.now();
+  const catalogRaw = JSON.parse(fs.readFileSync(opts.catalog, 'utf8'));
+  const models = catalogRaw.models;
+  if (!Array.isArray(models)) throw new Error('Invalid catalog: missing models array');
+  const state = loadState(opts.state);
+  const patch = JSON.parse(fs.readFileSync(opts.applyPatch, 'utf8'));
+
+  const before = countStats(models);
+  const byId = new Map(models.map(m => [m.id, m]));
+  const existingKeys = new Set();
+  for (const m of models) {
+    if (!isPlatform(m)) continue;
+    if (m.modelCode) existingKeys.add(`${m.brandId}|mc|${normKey(m.modelCode)}`);
+    if (m.displayName) existingKeys.add(`${m.brandId}|dn|${normKey(m.displayName)}`);
+  }
+
+  let addedCount = 0;
+  for (const nm of (patch.addedModels || [])) {
+    if (!nm?.id || byId.has(nm.id)) continue;
+    const mcKey = nm.modelCode ? `${nm.brandId}|mc|${normKey(nm.modelCode)}` : '';
+    const dnKey = nm.displayName ? `${nm.brandId}|dn|${normKey(nm.displayName)}` : '';
+    if ((mcKey && existingKeys.has(mcKey)) || (dnKey && existingKeys.has(dnKey))) continue;
+    models.push(nm);
+    byId.set(nm.id, nm);
+    if (mcKey) existingKeys.add(mcKey);
+    if (dnKey) existingKeys.add(dnKey);
+    addedCount++;
+  }
+
+  let updatedCount = 0;
+  for (const entry of (patch.updatedModels || [])) {
+    const target = byId.get(entry.id);
+    if (!target) continue;
+    if (applyModelPatchFillOnly(target, entry)) updatedCount++;
+  }
+
+  // Merge state deltas cleanly without overwriting other lanes
+  if (patch.lane && Number.isInteger(patch.laneModeIndex)) {
+    state.laneModeIndex[patch.lane] = patch.laneModeIndex;
+    if (patch.lane === 'all') state.lastModeIndex = patch.laneModeIndex;
+  }
+  if (Number.isInteger(patch.discoverySeedCursor)) {
+    state.discoverySeedCursor = patch.discoverySeedCursor;
+  }
+  for (const [k, ts] of Object.entries(patch.discoverySeedTriedDelta || {})) {
+    state.discoverySeedTried[k] = ts;
+  }
+  for (const [id, modesMap] of Object.entries(patch.attemptedDelta || {})) {
+    if (!state.attempted[id]) state.attempted[id] = {};
+    Object.assign(state.attempted[id], modesMap);
+  }
+
+  const after = countStats(models);
+  const changedCount = updatedCount + addedCount;
+  if (changedCount > 0) {
+    if (catalogRaw.counts && typeof catalogRaw.counts === 'object') {
+      catalogRaw.counts.models = models.length;
+      catalogRaw.counts.staticCatalog = models.length;
+    }
+    catalogRaw.exportedAt = new Date().toISOString();
+  }
+
+  fs.writeFileSync(opts.state, JSON.stringify(state, null, 2), 'utf8');
+  const { rawSha, gzSha } = writeCatalogOutputs(catalogRaw, opts, changedCount);
   const summary = {
-    mode,
-    attempted: mode === 'discover' ? addedCount : results.length,
+    lane: patch.lane || 'all',
+    mode: patch.mode || 'unknown',
+    attempted: patch.attempted || 0,
     updated: updatedCount,
     added: addedCount,
     changed: changedCount,
     before,
     after,
-    delta,
+    delta: computeDelta(before, after),
     rawSha,
     gzSha,
-    elapsedSec: Math.round((Date.now() - startedAt) / 1000),
+    elapsedSec: patch.elapsedSec || Math.round((Date.now() - startedAt) / 1000),
+  };
+  fs.writeFileSync(opts.summary, JSON.stringify(summary, null, 2), 'utf8');
+  console.log('[auto-enrich] REBASE-MERGE SUMMARY:', JSON.stringify(summary));
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  if (opts.applyPatch) {
+    runApplyPatch(opts);
+    return;
+  }
+
+  const baseUrl = process.env.NEW_API_BASE_URL || '';
+  const apiKey = process.env.NEW_API_KEY || '';
+  const primaryModel = process.env.PRIMARY_MODEL || 'Gemini-4-Hydrogen';
+  const fallbackModel = process.env.FALLBACK_MODEL || 'Gemini-4-Neon';
+  const maxRuntimeMs = Number(process.env.MAX_RUNTIME_MS) || 1380000;
+  const startedAt = Date.now();
+
+  if (!opts.dryRun && (!baseUrl || !apiKey)) {
+    throw new Error('Missing NEW_API_BASE_URL or NEW_API_KEY environment variables');
+  }
+
+  const catalogRaw = JSON.parse(fs.readFileSync(opts.catalog, 'utf8'));
+  const models = catalogRaw.models;
+  if (!Array.isArray(models)) throw new Error('Invalid catalog: missing models array');
+
+  const state = loadState(opts.state);
+  const before = countStats(models);
+  const { mode, laneModeIndex } = pickMode(opts.mode, opts.lane, state, before);
+  console.log(`[auto-enrich] lane=${opts.lane} mode=${mode} batchSize=${opts.batchSize} concurrency=${opts.concurrency} seedsPool=${DISCOVERY_SEEDS.length} primary=${primaryModel} fallback=${fallbackModel}`);
+
+  if (opts.dryRun) {
+    if (mode === 'discover') {
+      const { picked } = selectDiscoverySeeds(state, Math.min(20, opts.batchSize));
+      console.log(`[auto-enrich] dry-run discovery pool=${DISCOVERY_SEEDS.length} sample:`, picked.slice(0, 6).map(s => `${s.brandId}: ${s.query}`));
+    } else {
+      const targets = selectTargets(models, mode, state, opts.batchSize);
+      console.log('[auto-enrich] dry-run sample targets:', targets.slice(0, 6).map(t => `${t.id} (${t.displayName})`));
+    }
+    return;
+  }
+
+  let addedModels = [];
+  let discoveryMeta = { attemptedSeeds: 0, discoverySeedCursor: null, discoverySeedTriedDelta: {} };
+  const updatedPatches = [];
+  const attemptedDelta = {};
+  const results = [];
+
+  if (mode === 'discover') {
+    const seedCount = Math.max(6, Math.min(40, Math.ceil(opts.batchSize / 3)));
+    const disc = await runDiscovery(models, state, { baseUrl, apiKey, primaryModel, fallbackModel }, seedCount, opts.concurrency, startedAt, maxRuntimeMs);
+    addedModels = disc.addedModels;
+    discoveryMeta = {
+      attemptedSeeds: disc.attemptedSeeds,
+      discoverySeedCursor: disc.discoverySeedCursor,
+      discoverySeedTriedDelta: disc.discoverySeedTriedDelta,
+    };
+  } else {
+    const targets = selectTargets(models, mode, state, opts.batchSize);
+    console.log(`[auto-enrich] selected targets=${targets.length}`);
+    let idx = 0;
+    async function worker() {
+      while (idx < targets.length) {
+        if (Date.now() - startedAt > maxRuntimeMs) {
+          console.warn('[auto-enrich] reached MAX_RUNTIME_MS, stopping early');
+          break;
+        }
+        const cur = targets[idx++];
+        const snap = snapshotModel(cur);
+        try {
+          const r = await processModel(cur, mode, { baseUrl, apiKey, primaryModel, fallbackModel });
+          results.push(r);
+          const nowIso = new Date().toISOString();
+          if (!state.attempted[cur.id]) state.attempted[cur.id] = {};
+          state.attempted[cur.id][mode] = nowIso;
+          if (!attemptedDelta[cur.id]) attemptedDelta[cur.id] = {};
+          attemptedDelta[cur.id][mode] = nowIso;
+          if (r.applied) {
+            updatedPatches.push(extractModelPatch(snap, cur, r.fields || []));
+          }
+          console.log(`[auto-enrich] ${cur.id} -> applied=${r.applied} fields=${(r.fields || []).join(',') || '-'} reason=${r.reason || 'ok'}`);
+        } catch (err) {
+          results.push({ id: cur.id, applied: false, fields: [], reason: err.message });
+          console.warn(`[auto-enrich] ${cur.id} -> error: ${err.message}`);
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: opts.concurrency }, () => worker()));
+  }
+
+  const after = countStats(models);
+  const updatedCount = updatedPatches.length;
+  const addedCount = addedModels.length;
+  const changedCount = updatedCount + addedCount;
+  const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+
+  if (opts.patchOut) {
+    const patchObj = {
+      lane: opts.lane,
+      mode,
+      laneModeIndex,
+      attempted: mode === 'discover' ? discoveryMeta.attemptedSeeds : results.length,
+      elapsedSec,
+      addedModels,
+      updatedModels: updatedPatches,
+      attemptedDelta,
+      discoverySeedCursor: discoveryMeta.discoverySeedCursor,
+      discoverySeedTriedDelta: discoveryMeta.discoverySeedTriedDelta,
+    };
+    fs.writeFileSync(opts.patchOut, JSON.stringify(patchObj), 'utf8');
+  }
+
+  if (changedCount > 0 && opts.out) {
+    if (catalogRaw.counts && typeof catalogRaw.counts === 'object') {
+      catalogRaw.counts.models = models.length;
+      catalogRaw.counts.staticCatalog = models.length;
+    }
+    catalogRaw.exportedAt = new Date().toISOString();
+  }
+
+  if (!opts.patchOut || opts.out) {
+    fs.writeFileSync(opts.state, JSON.stringify(state, null, 2), 'utf8');
+  }
+  const { rawSha, gzSha } = writeCatalogOutputs(catalogRaw, opts, changedCount);
+
+  const summary = {
+    lane: opts.lane,
+    mode,
+    attempted: mode === 'discover' ? discoveryMeta.attemptedSeeds : results.length,
+    updated: updatedCount,
+    added: addedCount,
+    changed: changedCount,
+    before,
+    after,
+    delta: computeDelta(before, after),
+    rawSha,
+    gzSha,
+    elapsedSec,
   };
   fs.writeFileSync(opts.summary, JSON.stringify(summary, null, 2), 'utf8');
   console.log('[auto-enrich] SUMMARY:', JSON.stringify(summary));

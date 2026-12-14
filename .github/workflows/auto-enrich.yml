@@ -1,10 +1,19 @@
 name: Auto Enrich Catalog
 
+run-name: "Auto Enrich [${{ github.event.inputs.lane || 'lane_a' }}] (${{ github.event.inputs.mode || 'auto' }})"
+
 on:
-  schedule:
-    - cron: '*/30 * * * *'
   workflow_dispatch:
     inputs:
+      lane:
+        description: 'Worker lane (lane_a: discover+mem_ssd, lane_b: meta_bios+board+tim_inv, all: 5-mode)'
+        required: false
+        default: 'lane_a'
+        type: choice
+        options:
+          - lane_a
+          - lane_b
+          - all
       mode:
         description: 'Enrichment mode (auto, discover, mem_ssd, meta_bios, board, tim_inv)'
         required: false
@@ -20,14 +29,19 @@ on:
       batch_size:
         description: 'Models per run (1-200)'
         required: false
-        default: '40'
+        default: '100'
+        type: string
+      concurrency:
+        description: 'Internal API concurrency per lane (1-8)'
+        required: false
+        default: '6'
         type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: corgi-auto-enrich
+  group: corgi-auto-enrich-${{ github.event.inputs.lane || 'lane_a' }}
   cancel-in-progress: false
 
 jobs:
@@ -62,12 +76,7 @@ jobs:
             echo "Unexpected latest tag: $TAG" >&2
             exit 1
           fi
-          CUR_VER="${BASH_REMATCH[1]}"
-          NEXT_VER=$((CUR_VER + 1))
-          NEXT_TAG="v${NEXT_VER}"
           echo "cur_tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "next_tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
-          echo "next_ver=${NEXT_VER}" >> "$GITHUB_OUTPUT"
 
           GZ_URL=$(echo "$REL_JSON" | jq -r '.assets[] | select(.name | endswith(".json.gz")) | .browser_download_url' | head -n 1)
           if [ -z "$GZ_URL" ]; then
@@ -83,98 +92,147 @@ jobs:
           else
             echo '{}' > /tmp/corgi-work/auto-enrich-state.json
           fi
-          echo "Downloaded $TAG -> preparing $NEXT_TAG"
+          echo "Downloaded base release $TAG"
 
-      - name: Run auto-enrich worker
+      - name: Run auto-enrich worker (produce patch)
         id: run_enrich
         env:
           NEW_API_BASE_URL: ${{ secrets.NEW_API_BASE_URL }}
           NEW_API_KEY: ${{ secrets.NEW_API_KEY }}
           PRIMARY_MODEL: Gemini-4-Hydrogen
           FALLBACK_MODEL: Gemini-4-Neon
-          MAX_RUNTIME_MS: '1380000'
+          MAX_RUNTIME_MS: '1320000'
         run: |
           set -euo pipefail
-          NEXT_TAG="${{ steps.latest.outputs.next_tag }}"
+          LANE="${{ github.event.inputs.lane || 'lane_a' }}"
           MODE="${{ github.event.inputs.mode || 'auto' }}"
-          BATCH="${{ github.event.inputs.batch_size || '40' }}"
+          BATCH="${{ github.event.inputs.batch_size || '100' }}"
+          CONC="${{ github.event.inputs.concurrency || '6' }}"
           node scripts/auto-enrich.mjs \
             --catalog /tmp/corgi-work/catalog.in.json \
-            --out "/tmp/corgi-work/catalog.${NEXT_TAG}.json" \
-            --gzip-out "/tmp/corgi-work/catalog.${NEXT_TAG}.json.gz" \
-            --sha-out /tmp/corgi-work/SHA256SUMS.txt \
             --state /tmp/corgi-work/auto-enrich-state.json \
+            --patch-out /tmp/corgi-work/patch.json \
             --summary /tmp/corgi-work/summary.json \
+            --lane "$LANE" \
             --mode "$MODE" \
             --batch-size "$BATCH" \
-            --concurrency 4
-          CHANGED=$(jq -r '.changed' /tmp/corgi-work/summary.json)
-          echo "changed=${CHANGED}" >> "$GITHUB_OUTPUT"
+            --concurrency "$CONC"
           cat /tmp/corgi-work/summary.json
 
-      - name: Publish new GitHub Release
-        if: steps.run_enrich.outputs.changed != '0'
+      - name: Rebase patch onto latest Release and publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          NEXT_TAG="${{ steps.latest.outputs.next_tag }}"
-          MODE=$(jq -r '.mode' /tmp/corgi-work/summary.json)
-          UPDATED=$(jq -r '.updated' /tmp/corgi-work/summary.json)
-          ADDED=$(jq -r '.added' /tmp/corgi-work/summary.json)
-          ATTEMPTED=$(jq -r '.attempted' /tmp/corgi-work/summary.json)
-          RAW_SHA=$(jq -r '.rawSha' /tmp/corgi-work/summary.json)
-          PLATS=$(jq -r '.after.total' /tmp/corgi-work/summary.json)
-          DPLATS=$(jq -r '.delta.platforms' /tmp/corgi-work/summary.json)
-          MEM=$(jq -r '.after.memSlots' /tmp/corgi-work/summary.json)
-          DMEM=$(jq -r '.delta.memSlots' /tmp/corgi-work/summary.json)
-          SSD=$(jq -r '.after.ssdSlots' /tmp/corgi-work/summary.json)
-          DSSD=$(jq -r '.delta.ssdSlots' /tmp/corgi-work/summary.json)
-          GPU=$(jq -r '.after.gpuTim' /tmp/corgi-work/summary.json)
-          DGPU=$(jq -r '.delta.gpuTim' /tmp/corgi-work/summary.json)
-          CPU=$(jq -r '.after.cpuTim' /tmp/corgi-work/summary.json)
-          DCPU=$(jq -r '.delta.cpuTim' /tmp/corgi-work/summary.json)
-          BRD=$(jq -r '.after.boardNumber' /tmp/corgi-work/summary.json)
-          DBRD=$(jq -r '.delta.boardNumber' /tmp/corgi-work/summary.json)
-          INV=$(jq -r '.after.invertedMb' /tmp/corgi-work/summary.json)
-          DINV=$(jq -r '.delta.invertedMb' /tmp/corgi-work/summary.json)
-          YR=$(jq -r '.after.year' /tmp/corgi-work/summary.json)
-          DYR=$(jq -r '.delta.year' /tmp/corgi-work/summary.json)
-          GT=$(jq -r '.after.gpuType' /tmp/corgi-work/summary.json)
-          DGT=$(jq -r '.delta.gpuType' /tmp/corgi-work/summary.json)
-          IMG=$(jq -r '.after.images' /tmp/corgi-work/summary.json)
-          DIMG=$(jq -r '.delta.images' /tmp/corgi-work/summary.json)
-          BIOS=$(jq -r '.after.specificBios' /tmp/corgi-work/summary.json)
-          DBIOS=$(jq -r '.delta.specificBios' /tmp/corgi-work/summary.json)
+          for ATTEMPT in 1 2 3 4 5; do
+            echo "[rebase-publish] attempt ${ATTEMPT}/5"
+            rm -rf /tmp/corgi-rebase
+            mkdir -p /tmp/corgi-rebase
 
-          NOTES=$(cat <<EOF
-          Automated catalog enrichment (mode: ${MODE}, +${ADDED} new platforms, +${UPDATED}/${ATTEMPTED} updated).
-          - platforms: ${PLATS} (+${DPLATS})
-          - memSlots: ${MEM} (+${DMEM})
-          - ssdSlots: ${SSD} (+${DSSD})
-          - gpuTim: ${GPU} (+${DGPU})
-          - cpuTim: ${CPU} (+${DCPU})
-          - boardNumber: ${BRD} (+${DBRD})
-          - invertedMb: ${INV} (+${DINV})
-          - year: ${YR} (+${DYR})
-          - gpuType: ${GT} (+${DGT})
-          - images: ${IMG} (+${DIMG})
-          - specificBios: ${BIOS} (+${DBIOS})
-          - SHA256 (catalog.${NEXT_TAG}.json): ${RAW_SHA}
-          EOF
-          )
-          gh release create "${NEXT_TAG}" \
-            "/tmp/corgi-work/catalog.${NEXT_TAG}.json.gz" \
-            /tmp/corgi-work/SHA256SUMS.txt \
-            /tmp/corgi-work/auto-enrich-state.json \
-            --title "Catalog ${NEXT_TAG} (Auto-Enrich ${MODE})" \
-            --notes "$NOTES"
+            REL_JSON=$(curl -sfL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest")
+            CUR_TAG=$(echo "$REL_JSON" | jq -r '.tag_name')
+            if [[ ! "$CUR_TAG" =~ ^v([0-9]+)$ ]]; then
+              echo "Unexpected latest tag: $CUR_TAG" >&2
+              exit 1
+            fi
+            CUR_VER="${BASH_REMATCH[1]}"
+            NEXT_VER=$((CUR_VER + 1))
+            NEXT_TAG="v${NEXT_VER}"
 
-      - name: Persist cooldown state when no models changed
-        if: steps.run_enrich.outputs.changed == '0'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          CUR_TAG="${{ steps.latest.outputs.cur_tag }}"
-          gh release upload "${CUR_TAG}" /tmp/corgi-work/auto-enrich-state.json --clobber
+            GZ_URL=$(echo "$REL_JSON" | jq -r '.assets[] | select(.name | endswith(".json.gz")) | .browser_download_url' | head -n 1)
+            curl -sfL "$GZ_URL" -o /tmp/corgi-rebase/catalog.in.json.gz
+            gzip -dc /tmp/corgi-rebase/catalog.in.json.gz > /tmp/corgi-rebase/catalog.in.json
+
+            STATE_URL=$(echo "$REL_JSON" | jq -r '.assets[] | select(.name == "auto-enrich-state.json") | .browser_download_url' | head -n 1)
+            if [ -n "$STATE_URL" ]; then
+              curl -sfL "$STATE_URL" -o /tmp/corgi-rebase/auto-enrich-state.json || echo '{}' > /tmp/corgi-rebase/auto-enrich-state.json
+            else
+              echo '{}' > /tmp/corgi-rebase/auto-enrich-state.json
+            fi
+
+            node scripts/auto-enrich.mjs \
+              --apply-patch /tmp/corgi-work/patch.json \
+              --catalog /tmp/corgi-rebase/catalog.in.json \
+              --state /tmp/corgi-rebase/auto-enrich-state.json \
+              --out "/tmp/corgi-rebase/catalog.${NEXT_TAG}.json" \
+              --gzip-out "/tmp/corgi-rebase/catalog.${NEXT_TAG}.json.gz" \
+              --sha-out /tmp/corgi-rebase/SHA256SUMS.txt \
+              --summary /tmp/corgi-rebase/summary.json
+
+            CHANGED=$(jq -r '.changed' /tmp/corgi-rebase/summary.json)
+            if [ "$CHANGED" = "0" ]; then
+              echo "[rebase-publish] no catalog delta; persisting merged state to ${CUR_TAG}"
+              if gh release upload "${CUR_TAG}" /tmp/corgi-rebase/auto-enrich-state.json --clobber; then
+                exit 0
+              fi
+              SLEEP_SEC=$((5 + RANDOM % 6))
+              echo "[rebase-publish] state upload conflict, retrying in ${SLEEP_SEC}s..."
+              sleep "$SLEEP_SEC"
+              continue
+            fi
+
+            LANE=$(jq -r '.lane' /tmp/corgi-rebase/summary.json)
+            MODE=$(jq -r '.mode' /tmp/corgi-rebase/summary.json)
+            UPDATED=$(jq -r '.updated' /tmp/corgi-rebase/summary.json)
+            ADDED=$(jq -r '.added' /tmp/corgi-rebase/summary.json)
+            ATTEMPTED=$(jq -r '.attempted' /tmp/corgi-rebase/summary.json)
+            RAW_SHA=$(jq -r '.rawSha' /tmp/corgi-rebase/summary.json)
+            PLATS=$(jq -r '.after.total' /tmp/corgi-rebase/summary.json)
+            DPLATS=$(jq -r '.delta.platforms' /tmp/corgi-rebase/summary.json)
+            MEM=$(jq -r '.after.memSlots' /tmp/corgi-rebase/summary.json)
+            DMEM=$(jq -r '.delta.memSlots' /tmp/corgi-rebase/summary.json)
+            SSD=$(jq -r '.after.ssdSlots' /tmp/corgi-rebase/summary.json)
+            DSSD=$(jq -r '.delta.ssdSlots' /tmp/corgi-rebase/summary.json)
+            GPU=$(jq -r '.after.gpuTim' /tmp/corgi-rebase/summary.json)
+            DGPU=$(jq -r '.delta.gpuTim' /tmp/corgi-rebase/summary.json)
+            CPU=$(jq -r '.after.cpuTim' /tmp/corgi-rebase/summary.json)
+            DCPU=$(jq -r '.delta.cpuTim' /tmp/corgi-rebase/summary.json)
+            BRD=$(jq -r '.after.boardNumber' /tmp/corgi-rebase/summary.json)
+            DBRD=$(jq -r '.delta.boardNumber' /tmp/corgi-rebase/summary.json)
+            INV=$(jq -r '.after.invertedMb' /tmp/corgi-rebase/summary.json)
+            DINV=$(jq -r '.delta.invertedMb' /tmp/corgi-rebase/summary.json)
+            YR=$(jq -r '.after.year' /tmp/corgi-rebase/summary.json)
+            DYR=$(jq -r '.delta.year' /tmp/corgi-rebase/summary.json)
+            GT=$(jq -r '.after.gpuType' /tmp/corgi-rebase/summary.json)
+            DGT=$(jq -r '.delta.gpuType' /tmp/corgi-rebase/summary.json)
+            IMG=$(jq -r '.after.images' /tmp/corgi-rebase/summary.json)
+            DIMG=$(jq -r '.delta.images' /tmp/corgi-rebase/summary.json)
+            BIOS=$(jq -r '.after.specificBios' /tmp/corgi-rebase/summary.json)
+            DBIOS=$(jq -r '.delta.specificBios' /tmp/corgi-rebase/summary.json)
+
+            NOTES=$(cat <<EOF
+            Automated catalog enrichment (lane: ${LANE}, mode: ${MODE}, +${ADDED} new platforms, +${UPDATED}/${ATTEMPTED} updated).
+            - platforms: ${PLATS} (+${DPLATS})
+            - memSlots: ${MEM} (+${DMEM})
+            - ssdSlots: ${SSD} (+${DSSD})
+            - gpuTim: ${GPU} (+${DGPU})
+            - cpuTim: ${CPU} (+${DCPU})
+            - boardNumber: ${BRD} (+${DBRD})
+            - invertedMb: ${INV} (+${DINV})
+            - year: ${YR} (+${DYR})
+            - gpuType: ${GT} (+${DGT})
+            - images: ${IMG} (+${DIMG})
+            - specificBios: ${BIOS} (+${DBIOS})
+            - SHA256 (catalog.${NEXT_TAG}.json): ${RAW_SHA}
+            EOF
+            )
+
+            if gh release create "${NEXT_TAG}" \
+              "/tmp/corgi-rebase/catalog.${NEXT_TAG}.json.gz" \
+              /tmp/corgi-rebase/SHA256SUMS.txt \
+              /tmp/corgi-rebase/auto-enrich-state.json \
+              --title "Catalog ${NEXT_TAG} (Auto-Enrich ${LANE}/${MODE})" \
+              --notes "$NOTES"; then
+              echo "[rebase-publish] published ${NEXT_TAG} successfully"
+              exit 0
+            fi
+
+            SLEEP_SEC=$((5 + RANDOM % 6))
+            echo "[rebase-publish] tag ${NEXT_TAG} conflict (other lane published first), rebasing in ${SLEEP_SEC}s..."
+            sleep "$SLEEP_SEC"
+          done
+          echo "[rebase-publish] failed after 5 attempts" >&2
+          exit 1
