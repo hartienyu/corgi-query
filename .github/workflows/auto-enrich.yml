@@ -203,22 +203,20 @@ jobs:
             BIOS=$(jq -r '.after.specificBios' /tmp/corgi-rebase/summary.json)
             DBIOS=$(jq -r '.delta.specificBios' /tmp/corgi-rebase/summary.json)
 
-            NOTES=$(cat <<EOF
-            Automated catalog enrichment (lane: ${LANE}, mode: ${MODE}, +${ADDED} new platforms, +${UPDATED}/${ATTEMPTED} updated).
-            - platforms: ${PLATS} (+${DPLATS})
-            - memSlots: ${MEM} (+${DMEM})
-            - ssdSlots: ${SSD} (+${DSSD})
-            - gpuTim: ${GPU} (+${DGPU})
-            - cpuTim: ${CPU} (+${DCPU})
-            - boardNumber: ${BRD} (+${DBRD})
-            - invertedMb: ${INV} (+${DINV})
-            - year: ${YR} (+${DYR})
-            - gpuType: ${GT} (+${DGT})
-            - images: ${IMG} (+${DIMG})
-            - specificBios: ${BIOS} (+${DBIOS})
-            - SHA256 (catalog.${NEXT_TAG}.json): ${RAW_SHA}
-            EOF
-            )
+            NOTES=$(printf '%s\n' \
+              "Automated catalog enrichment (lane: ${LANE}, mode: ${MODE}, +${ADDED} new platforms, +${UPDATED}/${ATTEMPTED} updated)." \
+              "- platforms: ${PLATS} (+${DPLATS})" \
+              "- memSlots: ${MEM} (+${DMEM})" \
+              "- ssdSlots: ${SSD} (+${DSSD})" \
+              "- gpuTim: ${GPU} (+${DGPU})" \
+              "- cpuTim: ${CPU} (+${DCPU})" \
+              "- boardNumber: ${BRD} (+${DBRD})" \
+              "- invertedMb: ${INV} (+${DINV})" \
+              "- year: ${YR} (+${DYR})" \
+              "- gpuType: ${GT} (+${DGT})" \
+              "- images: ${IMG} (+${DIMG})" \
+              "- specificBios: ${BIOS} (+${DBIOS})" \
+              "- SHA256 (catalog.${NEXT_TAG}.json): ${RAW_SHA}")
 
             if gh release create "${NEXT_TAG}" \
               "/tmp/corgi-rebase/catalog.${NEXT_TAG}.json.gz" \
