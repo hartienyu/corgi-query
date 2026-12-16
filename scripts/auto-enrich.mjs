@@ -1185,12 +1185,14 @@ async function runDiscovery(models, state, cfg, maxSeeds, concurrency, startedAt
 }
 
 const LANE_MODES = {
-  lane_a: ['discover', 'mem_ssd'],
-  lane_b: ['meta_bios', 'board', 'tim_inv'],
+  lane_a: ['board', 'tim_inv', 'meta_bios', 'discover', 'mem_ssd'],
+  lane_b: ['tim_inv', 'meta_bios', 'board'],
   all: ['discover', 'mem_ssd', 'meta_bios', 'board', 'tim_inv'],
 };
 
-function pickMode(requested, lane, state, stats) {
+const SHARED_MODES = new Set(['board', 'tim_inv', 'meta_bios']);
+
+function pickMode(requested, lane, state, stats, models) {
   if (requested !== 'auto') return { mode: requested, laneModeIndex: null };
   const modes = LANE_MODES[lane] || LANE_MODES.all;
   if (!state.laneModeIndex || typeof state.laneModeIndex !== 'object') state.laneModeIndex = {};
@@ -1199,13 +1201,17 @@ function pickMode(requested, lane, state, stats) {
   state.laneModeIndex[lane] = nextIdx;
   if (lane === 'all') state.lastModeIndex = nextIdx;
   let chosen = modes[nextIdx];
-  if (chosen === 'mem_ssd' && stats.memSlots >= stats.total && stats.ssdSlots >= stats.total) {
-    chosen = lane === 'lane_a' ? 'discover' : 'meta_bios';
+  if (chosen === 'mem_ssd') {
+    const memDone = stats.memSlots >= stats.total && stats.ssdSlots >= stats.total;
+    const noEligible = Array.isArray(models) && selectTargets(models, 'mem_ssd', state, 1, lane).length === 0;
+    if (memDone || noEligible) {
+      chosen = lane === 'lane_a' ? 'board' : 'meta_bios';
+    }
   }
   return { mode: chosen, laneModeIndex: nextIdx };
 }
 
-function selectTargets(models, mode, state, batchSize) {
+function selectTargets(models, mode, state, batchSize, lane = 'all') {
   const now = Date.now();
   const attempted = state.attempted || {};
   const candidates = [];
@@ -1234,9 +1240,10 @@ function selectTargets(models, mode, state, batchSize) {
   }
 
   const isIfixit = m => String(m.id || '').startsWith('ifixit-');
+  const cmpId = (a, b) => String(a.id || '').localeCompare(String(b.id || ''));
   if (mode === 'mem_ssd') {
     const memRank = m => (isIfixit(m) ? 0 : 5000) + (Number(m.year) || 0);
-    candidates.sort((a, b) => memRank(b) - memRank(a));
+    candidates.sort((a, b) => (memRank(b) - memRank(a)) || cmpId(a, b));
   } else if (mode === 'board') {
     const boardRank = m => {
       const y = Number(m.year) || 0;
@@ -1246,7 +1253,7 @@ function selectTargets(models, mode, state, batchSize) {
       if (y === 0) return 2000 + prefixBonus;
       return 1000 + y;
     };
-    candidates.sort((a, b) => boardRank(b) - boardRank(a));
+    candidates.sort((a, b) => (boardRank(b) - boardRank(a)) || cmpId(a, b));
   } else if (mode === 'meta_bios') {
     const metaRank = m => {
       let score = isIfixit(m) ? 0 : 1500;
@@ -1256,7 +1263,7 @@ function selectTargets(models, mode, state, batchSize) {
       if (!hasSpecificBiosKeys(m)) score += 600;
       return score + (Number(m.year) || 0);
     };
-    candidates.sort((a, b) => metaRank(b) - metaRank(a));
+    candidates.sort((a, b) => (metaRank(b) - metaRank(a)) || cmpId(a, b));
   } else {
     const timRank = m => {
       const y = Number(m.year) || 0;
@@ -1269,7 +1276,13 @@ function selectTargets(models, mode, state, batchSize) {
       if (y === 0) return 1500 + invBonus + gpuBonus + prefixBonus;
       return 500 + invBonus + gpuBonus + y;
     };
-    candidates.sort((a, b) => timRank(b) - timRank(a));
+    candidates.sort((a, b) => (timRank(b) - timRank(a)) || cmpId(a, b));
+  }
+
+  // Deterministic even/odd sharding across lane_a & lane_b on shared modes to avoid duplicate work
+  if (SHARED_MODES.has(mode) && candidates.length >= 20 && (lane === 'lane_a' || lane === 'lane_b')) {
+    const parity = lane === 'lane_a' ? 0 : 1;
+    return candidates.filter((_, idx) => idx % 2 === parity).slice(0, batchSize);
   }
   return candidates.slice(0, batchSize);
 }
@@ -1602,7 +1615,7 @@ async function main() {
 
   const state = loadState(opts.state);
   const before = countStats(models);
-  const { mode, laneModeIndex } = pickMode(opts.mode, opts.lane, state, before);
+  const { mode, laneModeIndex } = pickMode(opts.mode, opts.lane, state, before, models);
   console.log(`[auto-enrich] lane=${opts.lane} mode=${mode} batchSize=${opts.batchSize} concurrency=${opts.concurrency} seedsPool=${DISCOVERY_SEEDS.length} primary=${primaryModel} fallback=${fallbackModel}`);
 
   if (opts.dryRun) {
@@ -1610,7 +1623,7 @@ async function main() {
       const { picked } = selectDiscoverySeeds(state, Math.min(20, opts.batchSize));
       console.log(`[auto-enrich] dry-run discovery pool=${DISCOVERY_SEEDS.length} sample:`, picked.slice(0, 6).map(s => `${s.brandId}: ${s.query}`));
     } else {
-      const targets = selectTargets(models, mode, state, opts.batchSize);
+      const targets = selectTargets(models, mode, state, opts.batchSize, opts.lane);
       console.log('[auto-enrich] dry-run sample targets:', targets.slice(0, 6).map(t => `${t.id} (${t.displayName})`));
     }
     return;
@@ -1632,7 +1645,7 @@ async function main() {
       discoverySeedTriedDelta: disc.discoverySeedTriedDelta,
     };
   } else {
-    const targets = selectTargets(models, mode, state, opts.batchSize);
+    const targets = selectTargets(models, mode, state, opts.batchSize, opts.lane);
     console.log(`[auto-enrich] selected targets=${targets.length}`);
     let idx = 0;
     async function worker() {

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       lane:
-        description: 'Worker lane (lane_a: discover+mem_ssd, lane_b: meta_bios+board+tim_inv, all: 5-mode)'
+        description: 'Worker lane (lane_a: board+tim_inv+meta_bios+discover+mem_ssd, lane_b: tim_inv+meta_bios+board, all: 5-mode)'
         required: false
         default: 'lane_a'
         type: choice
