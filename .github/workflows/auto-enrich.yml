@@ -58,7 +58,19 @@ jobs:
           node-version: '22'
 
       - name: Install poppler-utils for official PDF extraction
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
+        run: |
+          set -euo pipefail
+          if command -v pdftotext >/dev/null 2>&1; then
+            echo "pdftotext already installed"
+            exit 0
+          fi
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo apt-get update -qq -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- || true
+          else
+            sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+            sudo apt-get update -qq -o Acquire::Retries=3 || true
+          fi
+          sudo apt-get install -y -qq --no-install-recommends -o Acquire::Retries=3 poppler-utils || echo "::warning::poppler-utils install failed; continuing without PDF extraction"
 
       - name: Download latest catalog release and state
         id: latest
@@ -67,7 +79,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/corgi-work
-          REL_JSON=$(curl -sfL \
+          CURL_RETRY=(curl -sfL --retry 4 --retry-all-errors --retry-delay 3 --connect-timeout 15 --max-time 90)
+          REL_JSON=$("${CURL_RETRY[@]}" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest")
@@ -83,12 +96,12 @@ jobs:
             echo "No .json.gz asset in release $TAG" >&2
             exit 1
           fi
-          curl -sfL "$GZ_URL" -o /tmp/corgi-work/catalog.in.json.gz
+          "${CURL_RETRY[@]}" "$GZ_URL" -o /tmp/corgi-work/catalog.in.json.gz
           gzip -dc /tmp/corgi-work/catalog.in.json.gz > /tmp/corgi-work/catalog.in.json
 
           STATE_URL=$(echo "$REL_JSON" | jq -r '.assets[] | select(.name == "auto-enrich-state.json") | .browser_download_url' | head -n 1)
           if [ -n "$STATE_URL" ]; then
-            curl -sfL "$STATE_URL" -o /tmp/corgi-work/auto-enrich-state.json || echo '{}' > /tmp/corgi-work/auto-enrich-state.json
+            "${CURL_RETRY[@]}" "$STATE_URL" -o /tmp/corgi-work/auto-enrich-state.json || echo '{}' > /tmp/corgi-work/auto-enrich-state.json
           else
             echo '{}' > /tmp/corgi-work/auto-enrich-state.json
           fi
@@ -129,7 +142,8 @@ jobs:
             rm -rf /tmp/corgi-rebase
             mkdir -p /tmp/corgi-rebase
 
-            REL_JSON=$(curl -sfL \
+            CURL_RETRY=(curl -sfL --retry 4 --retry-all-errors --retry-delay 3 --connect-timeout 15 --max-time 90)
+            REL_JSON=$("${CURL_RETRY[@]}" \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest")
@@ -143,12 +157,12 @@ jobs:
             NEXT_TAG="v${NEXT_VER}"
 
             GZ_URL=$(echo "$REL_JSON" | jq -r '.assets[] | select(.name | endswith(".json.gz")) | .browser_download_url' | head -n 1)
-            curl -sfL "$GZ_URL" -o /tmp/corgi-rebase/catalog.in.json.gz
+            "${CURL_RETRY[@]}" "$GZ_URL" -o /tmp/corgi-rebase/catalog.in.json.gz
             gzip -dc /tmp/corgi-rebase/catalog.in.json.gz > /tmp/corgi-rebase/catalog.in.json
 
             STATE_URL=$(echo "$REL_JSON" | jq -r '.assets[] | select(.name == "auto-enrich-state.json") | .browser_download_url' | head -n 1)
             if [ -n "$STATE_URL" ]; then
-              curl -sfL "$STATE_URL" -o /tmp/corgi-rebase/auto-enrich-state.json || echo '{}' > /tmp/corgi-rebase/auto-enrich-state.json
+              "${CURL_RETRY[@]}" "$STATE_URL" -o /tmp/corgi-rebase/auto-enrich-state.json || echo '{}' > /tmp/corgi-rebase/auto-enrich-state.json
             else
               echo '{}' > /tmp/corgi-rebase/auto-enrich-state.json
             fi
