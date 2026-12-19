@@ -6,13 +6,15 @@ on:
   workflow_dispatch:
     inputs:
       lane:
-        description: 'Worker lane (lane_a: board+tim_inv+meta_bios+discover+mem_ssd, lane_b: tim_inv+meta_bios+board, all: 5-mode)'
+        description: 'Worker lane (lane_a/b: Hydrogen, lane_c/d: Helium, all: 5-mode)'
         required: false
         default: 'lane_a'
         type: choice
         options:
           - lane_a
           - lane_b
+          - lane_c
+          - lane_d
           - all
       mode:
         description: 'Enrichment mode (auto, discover, mem_ssd, meta_bios, board, tim_inv)'
@@ -112,8 +114,6 @@ jobs:
         env:
           NEW_API_BASE_URL: ${{ secrets.NEW_API_BASE_URL }}
           NEW_API_KEY: ${{ secrets.NEW_API_KEY }}
-          PRIMARY_MODEL: Gemini-4-Hydrogen
-          FALLBACK_MODEL: Gemini-4-Neon
           MAX_RUNTIME_MS: '1320000'
         run: |
           set -euo pipefail
@@ -121,6 +121,16 @@ jobs:
           MODE="${{ github.event.inputs.mode || 'auto' }}"
           BATCH="${{ github.event.inputs.batch_size || '100' }}"
           CONC="${{ github.event.inputs.concurrency || '6' }}"
+          if [ "$LANE" = "lane_c" ] || [ "$LANE" = "lane_d" ]; then
+            export PRIMARY_MODEL="Gemini-4-Helium"
+            export FALLBACK_MODEL="Gemini-4-Neon"
+            if [ "$CONC" -lt 8 ] 2>/dev/null; then
+              CONC="8"
+            fi
+          else
+            export PRIMARY_MODEL="Gemini-4-Hydrogen"
+            export FALLBACK_MODEL="Gemini-4-Neon"
+          fi
           node scripts/auto-enrich.mjs \
             --catalog /tmp/corgi-work/catalog.in.json \
             --state /tmp/corgi-work/auto-enrich-state.json \
@@ -137,8 +147,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for ATTEMPT in 1 2 3 4 5; do
-            echo "[rebase-publish] attempt ${ATTEMPT}/5"
+          for ATTEMPT in 1 2 3 4 5 6 7 8; do
+            echo "[rebase-publish] attempt ${ATTEMPT}/8"
             rm -rf /tmp/corgi-rebase
             mkdir -p /tmp/corgi-rebase
 
@@ -246,5 +256,5 @@ jobs:
             echo "[rebase-publish] tag ${NEXT_TAG} conflict (other lane published first), rebasing in ${SLEEP_SEC}s..."
             sleep "$SLEEP_SEC"
           done
-          echo "[rebase-publish] failed after 5 attempts" >&2
+          echo "[rebase-publish] failed after 8 attempts" >&2
           exit 1

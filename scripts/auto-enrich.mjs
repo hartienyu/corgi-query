@@ -1187,10 +1187,19 @@ async function runDiscovery(models, state, cfg, maxSeeds, concurrency, startedAt
 const LANE_MODES = {
   lane_a: ['board', 'tim_inv', 'meta_bios', 'discover', 'mem_ssd'],
   lane_b: ['tim_inv', 'meta_bios', 'board'],
+  lane_c: ['meta_bios', 'board', 'tim_inv', 'mem_ssd'],
+  lane_d: ['board', 'tim_inv', 'meta_bios', 'discover'],
   all: ['discover', 'mem_ssd', 'meta_bios', 'board', 'tim_inv'],
 };
 
-const SHARED_MODES = new Set(['board', 'tim_inv', 'meta_bios']);
+const LANE_SHARDS = {
+  lane_a: 0,
+  lane_b: 1,
+  lane_c: 2,
+  lane_d: 3,
+};
+
+const SHARED_MODES = new Set(['board', 'tim_inv', 'meta_bios', 'mem_ssd']);
 
 function pickMode(requested, lane, state, stats, models) {
   if (requested !== 'auto') return { mode: requested, laneModeIndex: null };
@@ -1205,7 +1214,7 @@ function pickMode(requested, lane, state, stats, models) {
     const memDone = stats.memSlots >= stats.total && stats.ssdSlots >= stats.total;
     const noEligible = Array.isArray(models) && selectTargets(models, 'mem_ssd', state, 1, lane).length === 0;
     if (memDone || noEligible) {
-      chosen = lane === 'lane_a' ? 'board' : 'meta_bios';
+      chosen = (lane === 'lane_a' || lane === 'lane_d') ? 'board' : 'meta_bios';
     }
   }
   return { mode: chosen, laneModeIndex: nextIdx };
@@ -1279,10 +1288,15 @@ function selectTargets(models, mode, state, batchSize, lane = 'all') {
     candidates.sort((a, b) => (timRank(b) - timRank(a)) || cmpId(a, b));
   }
 
-  // Deterministic even/odd sharding across lane_a & lane_b on shared modes to avoid duplicate work
-  if (SHARED_MODES.has(mode) && candidates.length >= 20 && (lane === 'lane_a' || lane === 'lane_b')) {
-    const parity = lane === 'lane_a' ? 0 : 1;
-    return candidates.filter((_, idx) => idx % 2 === parity).slice(0, batchSize);
+  // Deterministic 4-way sharding across lane_a..lane_d on shared modes to avoid duplicate work
+  if (SHARED_MODES.has(mode) && Object.prototype.hasOwnProperty.call(LANE_SHARDS, lane)) {
+    const shardIdx = LANE_SHARDS[lane];
+    if (candidates.length >= 40) {
+      return candidates.filter((_, idx) => idx % 4 === shardIdx).slice(0, batchSize);
+    }
+    if (candidates.length >= 20) {
+      return candidates.filter((_, idx) => idx % 2 === (shardIdx % 2)).slice(0, batchSize);
+    }
   }
   return candidates.slice(0, batchSize);
 }
