@@ -171,7 +171,7 @@ function parseArgs(argv) {
     lane: 'all',
     mode: 'auto',
     batchSize: 100,
-    concurrency: 6,
+    concurrency: 3,
     dryRun: false,
   };
   for (let i = 2; i < argv.length; i++) {
@@ -187,7 +187,7 @@ function parseArgs(argv) {
     else if (a === '--lane') opts.lane = argv[++i];
     else if (a === '--mode') opts.mode = argv[++i];
     else if (a === '--batch-size') opts.batchSize = Math.max(1, Math.min(200, Number(argv[++i]) || 100));
-    else if (a === '--concurrency') opts.concurrency = Math.max(1, Math.min(8, Number(argv[++i]) || 6));
+    else if (a === '--concurrency') opts.concurrency = Math.max(1, Math.min(6, Number(argv[++i]) || 3));
     else if (a === '--dry-run') opts.dryRun = true;
     else throw new Error(`Unknown argument: ${a}`);
   }
@@ -1288,15 +1288,10 @@ function selectTargets(models, mode, state, batchSize, lane = 'all') {
     candidates.sort((a, b) => (timRank(b) - timRank(a)) || cmpId(a, b));
   }
 
-  // Deterministic 4-way sharding across lane_a..lane_d on shared modes to avoid duplicate work
-  if (SHARED_MODES.has(mode) && Object.prototype.hasOwnProperty.call(LANE_SHARDS, lane)) {
-    const shardIdx = LANE_SHARDS[lane];
-    if (candidates.length >= 40) {
-      return candidates.filter((_, idx) => idx % 4 === shardIdx).slice(0, batchSize);
-    }
-    if (candidates.length >= 20) {
-      return candidates.filter((_, idx) => idx % 2 === (shardIdx % 2)).slice(0, batchSize);
-    }
+  // Deterministic 2-way sharding across active dual lanes (lane_a/lane_b) on shared modes
+  if (SHARED_MODES.has(mode) && candidates.length >= 20 && Object.prototype.hasOwnProperty.call(LANE_SHARDS, lane)) {
+    const parity = LANE_SHARDS[lane] % 2;
+    return candidates.filter((_, idx) => idx % 2 === parity).slice(0, batchSize);
   }
   return candidates.slice(0, batchSize);
 }

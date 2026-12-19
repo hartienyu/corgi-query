@@ -34,9 +34,9 @@ on:
         default: '100'
         type: string
       concurrency:
-        description: 'Internal API concurrency per lane (1-8)'
+        description: 'Internal API concurrency per lane (1-6)'
         required: false
-        default: '8'
+        default: '3'
         type: string
 
 permissions:
@@ -122,7 +122,7 @@ jobs:
           LANE="${{ github.event.inputs.lane || 'lane_a' }}"
           MODE="${{ github.event.inputs.mode || 'auto' }}"
           BATCH="${{ github.event.inputs.batch_size || '100' }}"
-          CONC="${{ github.event.inputs.concurrency || '8' }}"
+          CONC="${{ github.event.inputs.concurrency || '3' }}"
           node scripts/auto-enrich.mjs \
             --catalog /tmp/corgi-work/catalog.in.json \
             --state /tmp/corgi-work/auto-enrich-state.json \
