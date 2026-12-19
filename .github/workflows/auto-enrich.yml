@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       lane:
-        description: 'Worker lane (lane_a/b: Hydrogen, lane_c/d: Helium, all: 5-mode)'
+        description: 'Worker lane (lane_a..lane_d: 4-way sharded Helium, all: 5-mode)'
         required: false
         default: 'lane_a'
         type: choice
@@ -36,7 +36,7 @@ on:
       concurrency:
         description: 'Internal API concurrency per lane (1-8)'
         required: false
-        default: '6'
+        default: '8'
         type: string
 
 permissions:
@@ -114,23 +114,15 @@ jobs:
         env:
           NEW_API_BASE_URL: ${{ secrets.NEW_API_BASE_URL }}
           NEW_API_KEY: ${{ secrets.NEW_API_KEY }}
+          PRIMARY_MODEL: Gemini-4-Helium
+          FALLBACK_MODEL: Gemini-4-Neon
           MAX_RUNTIME_MS: '1320000'
         run: |
           set -euo pipefail
           LANE="${{ github.event.inputs.lane || 'lane_a' }}"
           MODE="${{ github.event.inputs.mode || 'auto' }}"
           BATCH="${{ github.event.inputs.batch_size || '100' }}"
-          CONC="${{ github.event.inputs.concurrency || '6' }}"
-          if [ "$LANE" = "lane_c" ] || [ "$LANE" = "lane_d" ]; then
-            export PRIMARY_MODEL="Gemini-4-Helium"
-            export FALLBACK_MODEL="Gemini-4-Neon"
-            if [ "$CONC" -lt 8 ] 2>/dev/null; then
-              CONC="8"
-            fi
-          else
-            export PRIMARY_MODEL="Gemini-4-Hydrogen"
-            export FALLBACK_MODEL="Gemini-4-Neon"
-          fi
+          CONC="${{ github.event.inputs.concurrency || '8' }}"
           node scripts/auto-enrich.mjs \
             --catalog /tmp/corgi-work/catalog.in.json \
             --state /tmp/corgi-work/auto-enrich-state.json \

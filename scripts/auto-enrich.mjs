@@ -1614,7 +1614,7 @@ async function main() {
 
   const baseUrl = process.env.NEW_API_BASE_URL || '';
   const apiKey = process.env.NEW_API_KEY || '';
-  const primaryModel = process.env.PRIMARY_MODEL || 'Gemini-4-Hydrogen';
+  const primaryModel = process.env.PRIMARY_MODEL || 'Gemini-4-Helium';
   const fallbackModel = process.env.FALLBACK_MODEL || 'Gemini-4-Neon';
   const maxRuntimeMs = Number(process.env.MAX_RUNTIME_MS) || 1380000;
   const startedAt = Date.now();
